@@ -1,0 +1,8 @@
+{
+  "name": "StrataHR",
+  "description": "Enterprise multi-tenant SaaS Human Resource Management System with RBAC, organization hierarchy, attendance & biometric framework, shift rosters, leave policies, ESS/MSS, and real-time notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,46 @@
+# Dependencies & builds
+node_modules/
+build/
+dist/
+coverage/
+.vite/
+
+# Environment files (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Local database files
+.pglite-data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & temporary files
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+tmp/
+temp/
+*.tmp
+*.swp
+*.bak
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Private keys, certificates & Firebase Admin service account credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*service-account*.json
+*serviceAccount*.json
+firebase-adminsdk*.json
+*-firebase-adminsdk-*.json
