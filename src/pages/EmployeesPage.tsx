@@ -1356,28 +1356,27 @@ export const EmployeesPage: React.FC<{
               className={inputClass}
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Work Email</label>
-              <input
-                type="email"
-                required
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="priya@strata.demo"
-                className={inputClass}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
-              <input
-                type="text"
-                value={form.phone}
-                onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                placeholder="+1 415 555 0190"
-                className={inputClass}
-              />
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Work Email</label>
+            <input
+              type="email"
+              required
+              maxLength={254}
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              placeholder="priya@strata.demo"
+              className={`${inputClass} w-full`}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
+            <input
+              type="text"
+              value={form.phone}
+              onChange={(e) => setForm({ ...form, phone: e.target.value })}
+              placeholder="+1 415 555 0190"
+              className={`${inputClass} w-full`}
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>

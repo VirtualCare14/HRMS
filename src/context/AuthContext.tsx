@@ -56,6 +56,7 @@ interface AuthContextValue {
   notifications: NotificationItem[];
   unreadCount: number;
   setActiveTenantOverride: (tenantId: number | null) => void;
+  getAccessToken: () => Promise<string | null>;
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
   loginWithCredentials: (params: {
     loginMethod: "workspace_code" | "subdomain";
@@ -315,6 +316,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         notifications,
         unreadCount,
         setActiveTenantOverride,
+        getAccessToken: getValidToken,
         apiFetch,
         loginWithCredentials,
         loginWithGoogle,

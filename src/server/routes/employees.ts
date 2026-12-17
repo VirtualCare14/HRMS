@@ -294,7 +294,11 @@ router.get("/:id", async (req: AuthRequest, res) => {
 const createEmployeeSchema = z.object({
   employeeCode: z.string().min(2),
   fullName: z.string().min(2),
-  email: z.string().email(),
+  email: z
+    .string()
+    .trim()
+    .max(254, "Email must be 254 characters or fewer")
+    .email("Please enter a valid email address"),
   phone: z.string().optional(),
   dob: z.string().optional(),
   gender: z.string().optional(),
@@ -546,7 +550,7 @@ router.post("/bulk-import", requirePermission("employees", "create"), async (req
           z.object({
             employeeCode: z.string().min(2),
             fullName: z.string().min(2),
-            email: z.string().email(),
+            email: z.string().trim().max(254).email(),
             phone: z.string().optional(),
             dateOfJoining: z.string().default(new Date().toISOString().slice(0, 10)),
             employmentType: z.string().default("full_time"),

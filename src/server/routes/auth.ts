@@ -1,10 +1,11 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { and, desc, eq, or } from "drizzle-orm";
+import { and, count, desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
+  branches,
   employees,
   loginHistory,
   roles,
@@ -12,6 +13,7 @@ import {
   users,
   userSessions,
 } from "../../db/schema.ts";
+import { DEFAULT_ROLE_DEFINITIONS } from "../permissions.ts";
 import { adminAuth } from "../../lib/firebase-admin.ts";
 import {
   type AuthRequest,
@@ -30,6 +32,135 @@ const loginSchema = z.object({
   subdomain: z.string().optional(),
   identifier: z.string().min(2, "Email or mobile is required"),
   password: z.string().min(4, "Password is required"),
+});
+
+// Public endpoint to check if initial production workspace setup is needed
+router.get("/setup-status", async (_req, res) => {
+  try {
+    await ensureSeeded();
+    const [{ value }] = await db.select({ value: count() }).from(tenants);
+    res.json({ needsSetup: Number(value) === 0 });
+  } catch (err) {
+    console.error("Failed to check setup status:", err);
+    res.status(500).json({ error: "Failed to check setup status" });
+  }
+});
+
+// One-time initial workspace + Super Admin setup (permanently disabled once 1+ tenant exists)
+router.post("/setup", async (req, res) => {
+  try {
+    const [{ value }] = await db.select({ value: count() }).from(tenants);
+    if (Number(value) > 0) {
+      return res.status(403).json({ error: "Initial workspace setup has already been completed." });
+    }
+
+    const schema = z.object({
+      companyName: z.string().trim().min(2, "Company name is required"),
+      workspaceCode: z
+        .string()
+        .trim()
+        .min(2, "Workspace code must be at least 2 characters")
+        .max(24)
+        .regex(/^[a-zA-Z0-9-]+$/, "Workspace code can only contain letters, numbers, and hyphens"),
+      subdomain: z
+        .string()
+        .trim()
+        .min(2, "Subdomain must be at least 2 characters")
+        .max(32)
+        .regex(/^[a-zA-Z0-9-]+$/, "Subdomain can only contain letters, numbers, and hyphens"),
+      fullName: z.string().trim().min(2, "Full name is required"),
+      email: z.string().trim().max(254).email("Valid email is required"),
+      password: z.string().min(8, "Password must be at least 8 characters"),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid setup input" });
+    }
+
+    const cleanCode = parsed.data.workspaceCode.toUpperCase();
+    const cleanSubdomain = parsed.data.subdomain.toLowerCase();
+    const cleanEmail = parsed.data.email.toLowerCase();
+    const passwordHash = await bcrypt.hash(parsed.data.password, 10);
+
+    const [tenant] = await db
+      .insert(tenants)
+      .values({
+        name: parsed.data.companyName,
+        workspaceCode: cleanCode,
+        subdomain: cleanSubdomain,
+        status: "active",
+        isDemo: false,
+      })
+      .returning();
+
+    let adminRoleId: number | null = null;
+    for (const def of DEFAULT_ROLE_DEFINITIONS) {
+      const [createdRole] = await db
+        .insert(roles)
+        .values({
+          tenantId: tenant.id,
+          name: def.name,
+          slug: def.slug,
+          description: def.description,
+          isSystem: true,
+          permissions: def.permissions,
+        })
+        .returning();
+      if (def.slug === "super_admin") {
+        adminRoleId = createdRole.id;
+      }
+    }
+
+    const [hqBranch] = await db
+      .insert(branches)
+      .values({
+        tenantId: tenant.id,
+        name: "Headquarters",
+        code: "HQ",
+        city: "Main Office",
+        country: "Global",
+        isHeadquarters: true,
+      })
+      .returning();
+
+    const [adminUser] = await db
+      .insert(users)
+      .values({
+        uid: `admin-${crypto.randomUUID()}`,
+        tenantId: tenant.id,
+        roleId: adminRoleId!,
+        email: cleanEmail,
+        passwordHash,
+        fullName: parsed.data.fullName,
+        isActive: true,
+        isDemo: false,
+      })
+      .returning();
+
+    await db.insert(employees).values({
+      tenantId: tenant.id,
+      userId: adminUser.id,
+      employeeCode: "EMP-0001",
+      fullName: parsed.data.fullName,
+      email: cleanEmail,
+      dateOfJoining: new Date().toISOString().slice(0, 10),
+      branchId: hqBranch.id,
+      employmentType: "full_time",
+      employmentStatus: "active",
+      isDemo: false,
+    });
+
+    res.status(201).json({
+      created: true,
+      workspaceCode: cleanCode,
+      subdomain: cleanSubdomain,
+      email: cleanEmail,
+    });
+  } catch (err: any) {
+    console.error("Initial setup failed:", err);
+    res.status(500).json({ error: err?.message || "Initial workspace setup failed" });
+  }
 });
 
 // Public endpoint to list demo workspaces (distinctly flagged isDemo)

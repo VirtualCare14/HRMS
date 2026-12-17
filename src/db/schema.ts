@@ -1,9 +1,13 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
+  index,
   integer,
   jsonb,
   numeric,
   pgTable,
+  real,
   serial,
   text,
   timestamp,
@@ -390,3 +394,165 @@ export const auditLogs = pgTable("audit_logs", {
   ipAddress: text("ip_address").default("127.0.0.1"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
+
+// ============================================================================
+// Biometric Face Recognition & Anti-Spoofing (Templates encrypted at rest;
+// raw face images are never stored in the database)
+// ============================================================================
+
+export const faceConsentRecords = pgTable(
+  "face_consent_records",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    employeeId: integer("employee_id").references(() => employees.id).notNull(),
+    consentGiven: boolean("consent_given").notNull().default(false),
+    policyVersion: text("policy_version").notNull(),
+    consentedAt: timestamp("consented_at"),
+    withdrawnAt: timestamp("withdrawn_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("face_consent_tenant_emp_idx").on(table.tenantId, table.employeeId),
+  ]
+);
+
+export const faceProfiles = pgTable(
+  "face_profiles",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    employeeId: integer("employee_id").references(() => employees.id).notNull(),
+    encryptedTemplate: text("encrypted_template").notNull(),
+    templateIv: text("template_iv").notNull(),
+    templateAuthTag: text("template_auth_tag").notNull(),
+    keyVersion: text("key_version").notNull().default("v1"),
+    modelVersion: text("model_version").notNull(),
+    status: text("status")
+      .$type<"active" | "revoked" | "pending_reenroll">()
+      .notNull()
+      .default("active"),
+    enrolledAt: timestamp("enrolled_at").defaultNow().notNull(),
+    enrolledBy: integer("enrolled_by").references(() => users.id),
+    revokedAt: timestamp("revoked_at"),
+    revokedBy: integer("revoked_by").references(() => users.id),
+    revokeReason: text("revoke_reason"),
+  },
+  (table) => [
+    uniqueIndex("face_profiles_active_emp_idx")
+      .on(table.tenantId, table.employeeId)
+      .where(sql`${table.status} = 'active'`),
+    index("face_profiles_tenant_emp_status_idx").on(
+      table.tenantId,
+      table.employeeId,
+      table.status
+    ),
+    check(
+      "face_profiles_status_check",
+      sql`${table.status} IN ('active', 'revoked', 'pending_reenroll')`
+    ),
+  ]
+);
+
+export const faceVerificationAttempts = pgTable(
+  "face_verification_attempts",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    employeeId: integer("employee_id").references(() => employees.id).notNull(),
+    action: text("action")
+      .$type<"enroll" | "clock_in" | "clock_out">()
+      .notNull(),
+    outcome: text("outcome")
+      .$type<"verified" | "mismatch" | "spoof_suspected" | "low_quality" | "error">()
+      .notNull(),
+    matchScore: numeric("match_score", { precision: 5, scale: 4 }),
+    livenessScore: numeric("liveness_score", { precision: 5, scale: 4 }),
+    failureReason: text("failure_reason"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    reviewedBy: integer("reviewed_by").references(() => users.id),
+    reviewedAt: timestamp("reviewed_at"),
+  },
+  (table) => [
+    index("face_attempts_tenant_created_idx").on(table.tenantId, table.createdAt),
+    index("face_attempts_tenant_emp_idx").on(
+      table.tenantId,
+      table.employeeId,
+      table.createdAt
+    ),
+    check(
+      "face_attempts_action_check",
+      sql`${table.action} IN ('enroll', 'clock_in', 'clock_out')`
+    ),
+    check(
+      "face_attempts_outcome_check",
+      sql`${table.outcome} IN ('verified', 'mismatch', 'spoof_suspected', 'low_quality', 'error')`
+    ),
+  ]
+);
+
+export const employeeFaceProfiles = pgTable(
+  "employee_face_profiles",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    employeeId: integer("employee_id").references(() => employees.id).notNull().unique(),
+    faceDescriptor: jsonb("face_descriptor").$type<number[]>().notNull(),
+    referenceImageUrl: text("reference_image_url"),
+    enrolledAt: timestamp("enrolled_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+  },
+  (table) => [
+    index("employee_face_profiles_tenant_emp_idx").on(table.tenantId, table.employeeId),
+  ]
+);
+
+export const attendanceFaceLogs = pgTable(
+  "attendance_face_logs",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    employeeId: integer("employee_id").references(() => employees.id).notNull(),
+    attendanceId: integer("attendance_id").references(() => attendanceRecords.id),
+    actionType: text("action_type").$type<"CHECK_IN" | "CHECK_OUT">().notNull(),
+    matchScore: real("match_score"),
+    livenessPassed: boolean("liveness_passed").notNull().default(false),
+    livenessChallenges: jsonb("liveness_challenges").$type<string[]>().notNull().default([]),
+    deviceInfo: text("device_info"),
+    ipAddress: text("ip_address"),
+    status: text("status")
+      .$type<"VERIFIED" | "REJECTED_SPOOF" | "REJECTED_MISMATCH">()
+      .notNull(),
+    failureReason: text("failure_reason"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("attendance_face_logs_tenant_created_idx").on(table.tenantId, table.createdAt),
+    index("attendance_face_logs_tenant_emp_idx").on(table.tenantId, table.employeeId, table.createdAt),
+  ]
+);
+
+export const attendanceCameras = pgTable(
+  "attendance_cameras",
+  {
+    id: serial("id").primaryKey(),
+    tenantId: integer("tenant_id").references(() => tenants.id).notNull(),
+    name: text("name").notNull(),
+    cameraType: text("camera_type")
+      .$type<"WEBCAM" | "ONVIF_RTSP">()
+      .notNull()
+      .default("ONVIF_RTSP"),
+    onvifHost: text("onvif_host"),
+    onvifPort: integer("onvif_port").default(80),
+    rtspUrl: text("rtsp_url"),
+    username: text("username"),
+    password: text("password"),
+    branchId: integer("branch_id").references(() => branches.id),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("attendance_cameras_tenant_active_idx").on(table.tenantId, table.isActive),
+  ]
+);

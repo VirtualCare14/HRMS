@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CalendarDays, Check, Clock, Download, Layers, Plus, Users, X } from "lucide-react";
+import { CalendarDays, Camera, Check, Clock, Download, Layers, Plus, ShieldCheck, Users, X } from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
+import { FaceCaptureModal } from "../components/attendance/FaceCaptureModal.tsx";
 import { ApplyLeaveDrawer } from "../components/leave/ApplyLeaveDrawer.tsx";
 import { RejectLeaveDrawer } from "../components/leave/RejectLeaveDrawer.tsx";
 import {
@@ -71,12 +72,22 @@ export const WorkspacePage: React.FC<{
     effectiveDate: new Date().toISOString().slice(0, 10),
     reason: "",
   });
+  const [faceEnrolled, setFaceEnrolled] = useState(false);
+  const [faceModalMode, setFaceModalMode] = useState<"ENROLL" | "CHECK_IN" | "CHECK_OUT" | null>(
+    null
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<any>("/api/dashboard/workspace");
+      const [res, faceStatus] = await Promise.all([
+        apiFetch<any>("/api/dashboard/workspace"),
+        apiFetch<{ enrolled: boolean }>("/api/attendance/face/status").catch(() => ({
+          enrolled: false,
+        })),
+      ]);
       setData(res);
+      setFaceEnrolled(Boolean(faceStatus?.enrolled));
       setLeaveForm((f) => {
         const types: any[] = res.leaveTypes || [];
         const emps: any[] = res.employees || [];
@@ -328,6 +339,24 @@ export const WorkspacePage: React.FC<{
                 label={`Completed (${data.todayRecord?.workingHours || 0}h)`}
               />
             )}
+            {faceEnrolled && !checkedOut && (
+              <button
+                type="button"
+                onClick={() => setFaceModalMode(checkedIn ? "CHECK_OUT" : "CHECK_IN")}
+                className="px-3.5 py-2 text-xs font-medium text-emerald-100 bg-emerald-500/20 border border-emerald-300/30 hover:bg-emerald-500/30 rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Camera className="w-3.5 h-3.5 text-emerald-300" />
+                {checkedIn ? "Face Check-Out" : "Face Check-In"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setFaceModalMode("ENROLL")}
+              className="px-3.5 py-2 text-xs font-medium text-amber-100 bg-white/10 border border-amber-300/25 hover:bg-white/15 rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
+              {faceEnrolled ? "Re-enroll Face" : "Enroll Face"}
+            </button>
             <button
               type="button"
               onClick={() => setLeaveOpen(true)}
@@ -1042,6 +1071,17 @@ export const WorkspacePage: React.FC<{
           </div>
         </form>
       </Drawer>
+
+      <FaceCaptureModal
+        open={Boolean(faceModalMode)}
+        mode={faceModalMode || "CHECK_IN"}
+        onClose={() => setFaceModalMode(null)}
+        onSuccess={async (result) => {
+          onNotify(result.message);
+          await load();
+        }}
+        onError={(msg) => onNotify(msg, "err")}
+      />
     </div>
   );
 };
