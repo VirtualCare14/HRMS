@@ -8,8 +8,8 @@ export const LoginPage: React.FC = () => {
   const { loginWithCredentials, loginWithGoogle } = useAuth();
   const prefersReducedMotion = useReducedMotion();
   const [loginMethod, setLoginMethod] = useState<"workspace_code" | "subdomain">("workspace_code");
-  const [workspaceCode, setWorkspaceCode] = useState(import.meta.env.DEV ? "STRATA" : "");
-  const [subdomain, setSubdomain] = useState(import.meta.env.DEV ? "strata" : "");
+  const [workspaceCode, setWorkspaceCode] = useState("STRATA");
+  const [subdomain, setSubdomain] = useState("strata");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -30,7 +30,6 @@ export const LoginPage: React.FC = () => {
       .then((r) => r.json())
       .then((d) => setNeedsSetup(Boolean(d.needsSetup)))
       .catch(() => {});
-    if (!import.meta.env.DEV) return;
     fetch("/api/auth/workspaces")
       .then((r) => r.json())
       .then((d) => setWorkspaces(d.workspaces || []))
@@ -85,9 +84,6 @@ export const LoginPage: React.FC = () => {
   };
 
   const handleDemoLogin = async (code: string, email: string) => {
-    if (!import.meta.env.DEV) {
-      return;
-    }
     setError(null);
     setSubmitting(true);
     try {
@@ -125,9 +121,7 @@ export const LoginPage: React.FC = () => {
     >
       {/* Left Full-Height Auth Panel */}
       <div
-        className={`relative ${
-          import.meta.env.DEV ? "lg:col-span-7" : "lg:col-span-12"
-        } flex flex-col justify-center px-6 sm:px-12 lg:px-14 xl:px-20 py-6 bg-gradient-to-br from-[#FFFBF7] via-[#FAFAF9] to-[#FFF7ED] overflow-y-auto`}
+        className="relative lg:col-span-7 flex flex-col justify-center px-6 sm:px-12 lg:px-14 xl:px-20 py-6 bg-gradient-to-br from-[#FFFBF7] via-[#FAFAF9] to-[#FFF7ED] overflow-y-auto"
       >
         <motion.div
           aria-hidden="true"
@@ -342,7 +336,7 @@ export const LoginPage: React.FC = () => {
                   required
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder={import.meta.env.DEV ? "admin@strata.demo" : "name@company.com"}
+                  placeholder="admin@strata.demo"
                   className="w-full pl-9 pr-3 py-2 text-sm bg-surface border border-border-subtle rounded-lg text-ink focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
                 />
               </div>
@@ -409,9 +403,8 @@ export const LoginPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Right Full-Height Demo Accounts Panel (Development Only) */}
-      {import.meta.env.DEV && (
-        <div className="lg:col-span-5 bg-gradient-to-br from-[#FFF7ED] via-[#FFFBF7] to-[#FEF3C7]/45 text-stone-900 border-t lg:border-t-0 lg:border-l border-orange-200/70 px-6 sm:px-8 lg:px-10 py-6 flex flex-col justify-between overflow-y-auto">
+      {/* Right Full-Height Demo Accounts Panel */}
+      <div className="lg:col-span-5 bg-gradient-to-br from-[#FFF7ED] via-[#FFFBF7] to-[#FEF3C7]/45 text-stone-900 border-t lg:border-t-0 lg:border-l border-orange-200/70 px-6 sm:px-8 lg:px-10 py-6 flex flex-col justify-between overflow-y-auto">
           <div>
             <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
               <div className="w-6 h-6 rounded-md bg-orange-100 border border-orange-200 text-orange-600 flex items-center justify-center">
@@ -512,7 +505,6 @@ export const LoginPage: React.FC = () => {
             </div>
           )}
         </div>
-      )}
       </motion.div>
   );
 };
