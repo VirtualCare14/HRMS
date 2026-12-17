@@ -2,6 +2,7 @@
 node_modules/
 build/
 dist/
+server.js
 coverage/
 .vite/
 
