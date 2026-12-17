@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { Router } from "express";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "../../db/query.ts";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -994,7 +994,12 @@ router.get("/stream/:cameraId", async (req: AuthRequest, res) => {
     return res.status(404).json({ error: "Camera not found" });
   }
 
-  const rtspUrl = buildEffectiveRtspUrl(camera);
+  const rtspUrl = buildEffectiveRtspUrl({
+    rtspUrl: camera.rtspUrl ?? null,
+    onvifHost: camera.onvifHost ?? null,
+    username: camera.username ?? null,
+    password: camera.password ?? null,
+  });
   if (!rtspUrl) {
     return res.status(400).json({ error: "Camera RTSP URL is not configured" });
   }
@@ -1074,7 +1079,12 @@ router.post("/capture-frame/:cameraId", async (req: AuthRequest, res) => {
     return res.status(404).json({ error: "Camera not found" });
   }
 
-  const rtspUrl = buildEffectiveRtspUrl(camera);
+  const rtspUrl = buildEffectiveRtspUrl({
+    rtspUrl: camera.rtspUrl ?? null,
+    onvifHost: camera.onvifHost ?? null,
+    username: camera.username ?? null,
+    password: camera.password ?? null,
+  });
   if (!rtspUrl) {
     return res.status(400).json({ error: "Camera RTSP URL is not configured" });
   }

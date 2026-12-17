@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, desc, eq, gte, lte } from "drizzle-orm";
+import { and, desc, eq, gte, lte } from "../../db/query.ts";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -78,6 +78,7 @@ router.get("/", requirePermission("attendance", "read"), async (req: AuthRequest
         branchId: emp?.branchId || null,
         branchName: emp?.branchId ? branchMap[emp.branchId] || "—" : "—",
         shiftName: r.shiftId ? shiftMap[r.shiftId] || "Standard" : "Standard",
+        status: r.status,
       };
     });
 

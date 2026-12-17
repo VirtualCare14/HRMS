@@ -1,6 +1,6 @@
 import bcrypt from "bcryptjs";
-import { count } from "drizzle-orm";
 import { db } from "../db/index.ts";
+import { count } from "../db/query.ts";
 import {
   announcements,
   attendanceRecords,

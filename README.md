@@ -1,7 +1,7 @@
 # StrataHR — Enterprise Multi-Tenant HRMS
 
 ## Repository & Migration Assessment
-The workspace started as a Vite + React 19 + Tailwind CSS v4 + Express application. Rather than creating a duplicate application or breaking the active AI Studio Vite runtime on port 3000, the repository was extended into a **Modular Monolith** preserving the Vite + React 19 frontend and pairing it with a modular Express + TypeScript backend (`server.ts`, `src/server/routes/*`), Drizzle ORM + PostgreSQL (`src/db/*`), Firebase Authentication, and Socket.IO real-time notifications.
+The workspace started as a Vite + React 19 + Tailwind CSS v4 + Express application. Rather than creating a duplicate application or breaking the active AI Studio Vite runtime on port 3000, the repository was extended into a **Modular Monolith** preserving the Vite + React 19 frontend and pairing it with a modular Express + TypeScript backend (`server.ts`, `src/server/routes/*`), Mongoose + MongoDB (`src/db/*`), Firebase Authentication, and Socket.IO real-time notifications.
 
 ## Architecture Modules
 - **Auth & Tenant Isolation**: `src/server/routes/auth.ts`, `src/server/middleware/auth.ts` (Workspace Code, Subdomain, Google OAuth, JWT access/refresh tokens, active session revocation).
@@ -15,7 +15,7 @@ The workspace started as a Vite + React 19 + Tailwind CSS v4 + Express applicati
 
 ## Development & Deployment Commands
 - **Install dependencies**: `npm install`
-- **Push Drizzle schema**: `npx drizzle-kit push --config=src/db/drizzle.config.ts`
+- **Database**: Set `MONGODB_URI` in `.env`. The server verifies the connection before listening and creates MongoDB collections and indexes through Mongoose.
 - **Development server (Port 3000)**: `npm run dev`
 - **Typecheck**: `npm run lint`
 - **Production build**: `npm run build`

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { and, count, desc, eq, or } from "drizzle-orm";
+import { and, count, desc, eq, or } from "../../db/query.ts";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {

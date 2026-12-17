@@ -4,6 +4,7 @@ import http from "http";
 import path from "path";
 import { Server as SocketIOServer } from "socket.io";
 import { createServer as createViteServer } from "vite";
+import { connectDatabase } from "./src/db/index.ts";
 import { apiRateLimit } from "./src/server/middleware/auth.ts";
 import { setSocketServer } from "./src/server/services/realtime.ts";
 import authRoutes from "./src/server/routes/auth.ts";
@@ -19,6 +20,7 @@ import dashboardRoutes from "./src/server/routes/dashboard.ts";
 import docsRoutes from "./src/server/routes/docs.ts";
 
 async function startServer() {
+  await connectDatabase();
   const app = express();
   const server = http.createServer(app);
   const PORT = Number(process.env.PORT || 3000);

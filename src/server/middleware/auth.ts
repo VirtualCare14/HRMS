@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "../../db/query.ts";
 import { adminAuth } from "../../lib/firebase-admin.ts";
 import { db } from "../../db/index.ts";
 import {

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, desc, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte } from "../../db/query.ts";
 import { db } from "../../db/index.ts";
 import {
   announcements,

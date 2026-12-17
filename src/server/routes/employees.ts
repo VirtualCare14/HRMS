@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, or } from "../../db/query.ts";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -59,7 +59,7 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
     const whereClause = and(...conditions);
 
     const [{ total }] = await db
-      .select({ total: sql<number>`count(*)::int` })
+      .select({ total: count() })
       .from(employees)
       .where(whereClause);
 
