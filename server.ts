@@ -11,7 +11,6 @@ import rolesRoutes from "./src/server/routes/roles.ts";
 import organizationRoutes from "./src/server/routes/organization.ts";
 import employeesRoutes from "./src/server/routes/employees.ts";
 import attendanceRoutes from "./src/server/routes/attendance.ts";
-import faceAttendanceRoutes from "./src/server/routes/faceAttendance.ts";
 import shiftsRoutes from "./src/server/routes/shifts.ts";
 import leaveRoutes from "./src/server/routes/leave.ts";
 import communicationRoutes from "./src/server/routes/communication.ts";
@@ -109,7 +108,6 @@ async function startServer() {
   app.use("/api/access", rolesRoutes);
   app.use("/api/organization", organizationRoutes);
   app.use("/api/employees", employeesRoutes);
-  app.use("/api/attendance/face", faceAttendanceRoutes);
   app.use("/api/attendance", attendanceRoutes);
   app.use("/api/shifts", shiftsRoutes);
   app.use("/api/leave", leaveRoutes);

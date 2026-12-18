@@ -11,7 +11,6 @@ import {
   Building2,
   CalendarClock,
   CalendarPlus,
-  Camera,
   Check,
   CheckCircle2,
   ClipboardCheck,
@@ -59,7 +58,6 @@ import {
 } from "../components/ui/TableSelection.tsx";
 import { AttendanceOverviewChart } from "../components/dashboard/AttendanceOverviewChart.tsx";
 import { RejectLeaveDrawer } from "../components/leave/RejectLeaveDrawer.tsx";
-import { FaceCaptureModal } from "../components/attendance/FaceCaptureModal.tsx";
 import type { NavKey } from "../components/layout/AppShell.tsx";
 
 const DEPT_COLORS = ["var(--color-primary)", "#2563EB", "#0D9488", "#0EA5E9", "#6366F1", "#64748B"];
@@ -180,7 +178,6 @@ export const OverviewPage: React.FC<{
     timezone: "America/Los_Angeles",
   });
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [faceModalMode, setFaceModalMode] = useState<"CHECK_IN" | "CHECK_OUT" | null>(null);
   const [rejectLeaveTarget, setRejectLeaveTarget] = useState<{ id: number; summary: string } | null>(
     null
   );
@@ -663,16 +660,6 @@ export const OverviewPage: React.FC<{
                 status="completed"
                 label={`Shift Completed (${data.todayAttendance.workingHours} hrs)`}
               />
-            )}
-            {!checkedOut && (
-              <button
-                type="button"
-                onClick={() => setFaceModalMode(checkedIn ? "CHECK_OUT" : "CHECK_IN")}
-                className={heroSecondaryBtnClass}
-              >
-                <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                {checkedIn ? "Face Check-Out" : "Face Check-In"}
-              </button>
             )}
             <button
               type="button"
@@ -1675,17 +1662,6 @@ export const OverviewPage: React.FC<{
           if (!rejectLeaveTarget) return;
           await handleApproval("leave", rejectLeaveTarget.id, "rejected", reason);
         }}
-      />
-
-      <FaceCaptureModal
-        open={Boolean(faceModalMode)}
-        mode={faceModalMode || "CHECK_IN"}
-        onClose={() => setFaceModalMode(null)}
-        onSuccess={async (result) => {
-          onNotify(result.message);
-          await load();
-        }}
-        onError={(msg) => onNotify(msg, "err")}
       />
     </div>
   );

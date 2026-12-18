@@ -10,7 +10,6 @@ import {
 } from "recharts";
 import {
   AlertTriangle,
-  Camera,
   Check,
   Clock,
   Cpu,
@@ -18,12 +17,10 @@ import {
   FileEdit,
   Plus,
   RefreshCw,
-  ShieldCheck,
   UserCheck,
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
-import { FaceCaptureModal } from "../components/attendance/FaceCaptureModal.tsx";
 import {
   Avatar,
   Drawer,
@@ -56,7 +53,7 @@ export const AttendancePage: React.FC<{
   onConsumeIntent?: () => void;
 }> = ({ onNotify, initialIntent, onConsumeIntent }) => {
   const { apiFetch, hasPermission } = useAuth();
-  const [tab, setTab] = useState<"logs" | "regularizations" | "biometric" | "face">("logs");
+  const [tab, setTab] = useState<"logs" | "regularizations" | "biometric">("logs");
   const today = new Date().toISOString().slice(0, 10);
   const weekAgo = new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10);
 
@@ -81,20 +78,6 @@ export const AttendancePage: React.FC<{
   const [meta, setMeta] = useState<any>({ employees: [], departments: [], branches: [] });
   const [regularizations, setRegularizations] = useState<any[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
-  const [faceLogs, setFaceLogs] = useState<any[]>([]);
-  const [faceCameras, setFaceCameras] = useState<any[]>([]);
-  const [cameraDrawerOpen, setCameraDrawerOpen] = useState(false);
-  const [cameraForm, setCameraForm] = useState({
-    name: "",
-    onvifHost: "",
-    onvifPort: 80,
-    rtspUrl: "",
-    username: "",
-    password: "",
-    branchId: "",
-  });
-  const [kioskModalMode, setKioskModalMode] = useState<"CHECK_IN" | "CHECK_OUT" | null>(null);
-  const [enrollTarget, setEnrollTarget] = useState<{ id: number; name: string } | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [manualOpen, setManualOpen] = useState(false);
@@ -127,19 +110,15 @@ export const AttendancePage: React.FC<{
       if (deptFilter) qs.set("departmentId", deptFilter);
       if (statusFilter !== "all") qs.set("status", statusFilter);
 
-      const [attData, regData, bioData, faceData, camData] = await Promise.all([
+      const [attData, regData, bioData] = await Promise.all([
         apiFetch<any>(`/api/attendance?${qs.toString()}`),
         apiFetch<any>("/api/attendance/regularizations"),
         apiFetch<any>("/api/attendance/biometric"),
-        apiFetch<any>("/api/attendance/face/logs").catch(() => ({ logs: [] })),
-        apiFetch<any>("/api/attendance/face/cameras").catch(() => ({ cameras: [] })),
       ]);
       setRecords(attData.records || []);
       setMeta(attData.meta || { employees: [], departments: [], branches: [] });
       setRegularizations(regData.regularizations || []);
       setDevices(bioData.devices || []);
-      setFaceLogs(faceData.logs || []);
-      setFaceCameras(camData.cameras || []);
     } catch (err: any) {
       onNotify(err.message || "Failed to load attendance", "err");
     } finally {
@@ -419,7 +398,6 @@ export const AttendancePage: React.FC<{
           { key: "logs", label: "Daily & Monthly Logs", count: records.length },
           { key: "regularizations", label: "Regularizations", count: pendingRegCount },
           { key: "biometric", label: "Biometric Devices", count: devices.length },
-          { key: "face", label: "Face Verification Logs", count: faceLogs.length },
         ]}
         activeKey={tab}
         onChange={(k) => setTab(k as any)}
@@ -1004,348 +982,6 @@ export const AttendancePage: React.FC<{
           </div>
         </div>
       )}
-
-      {tab === "face" && (
-        <div className="space-y-4">
-          <div className={tableCardClass}>
-            <div className={panelHeaderClass}>
-              <div>
-                <h3 className="text-sm font-semibold text-ink flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-primary" />
-                  AI Face Recognition & Anti-Spoofing Audit Logs
-                </h3>
-                <p className="text-xs text-ink-muted mt-0.5">
-                  Every live verification, spoof rejection, and mismatch attempt recorded with liveness challenges.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {hasPermission("attendance", "create") && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setKioskModalMode("CHECK_IN")}
-                      className={secondaryBtnClass}
-                    >
-                      <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                      Kiosk Check-In
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setKioskModalMode("CHECK_OUT")}
-                      className={secondaryBtnClass}
-                    >
-                      <Camera className="w-3.5 h-3.5 text-amber-600" />
-                      Kiosk Check-Out
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCameraDrawerOpen(true)}
-                      className={secondaryBtnClass}
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add IP / ONVIF Camera
-                    </button>
-                  </>
-                )}
-                {hasPermission("employees", "update") && meta.employees?.length > 0 && (
-                  <select
-                    defaultValue=""
-                    onChange={(e) => {
-                      const emp = meta.employees.find((x: any) => String(x.id) === e.target.value);
-                      if (emp) {
-                        setEnrollTarget({ id: emp.id, name: emp.fullName });
-                        e.target.value = "";
-                      }
-                    }}
-                    className={`${inputClass} max-w-[210px]`}
-                  >
-                    <option value="">Enroll / Re-enroll Employee...</option>
-                    {meta.employees.map((e: any) => (
-                      <option key={e.id} value={e.id}>
-                        {e.fullName} ({e.employeeCode})
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-            </div>
-
-            {faceLogs.length === 0 ? (
-              <EmptyState
-                title="No face verification logs yet"
-                description="Face check-in, check-out, and anti-spoofing audit events will appear here."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className={tableClass}>
-                  <thead>
-                    <tr className={tableHeadRowClass}>
-                      <th className="py-3.5 px-5">Employee</th>
-                      <th className="py-3.5 px-4">Action</th>
-                      <th className="py-3.5 px-4">Verification Status</th>
-                      <th className="py-3.5 px-4">Match Score</th>
-                      <th className="py-3.5 px-4">Liveness</th>
-                      <th className="py-3.5 px-4">Details</th>
-                      <th className="py-3.5 px-5 text-right">Timestamp</th>
-                    </tr>
-                  </thead>
-                  <tbody className={tableBodyClass}>
-                    {faceLogs.map((log: any) => (
-                      <tr key={log.id} className="hover:bg-surface-subtle/60 transition-colors">
-                        <td className="py-3 px-5">
-                          <div className="flex items-center gap-2.5">
-                            <Avatar name={log.employeeName} src={log.avatarUrl} size="sm" />
-                            <div>
-                              <div className="text-xs font-medium text-ink">{log.employeeName}</div>
-                              <div className="text-[11px] text-ink-muted font-mono">{log.employeeCode}</div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-xs font-medium text-ink">
-                          {log.actionType === "CHECK_IN" ? "Check-In" : "Check-Out"}
-                        </td>
-                        <td className="py-3 px-4">
-                          <StatusText
-                            status={
-                              log.status === "VERIFIED"
-                                ? "approved"
-                                : log.status === "REJECTED_SPOOF"
-                                ? "rejected"
-                                : "pending"
-                            }
-                            label={log.status}
-                          />
-                        </td>
-                        <td className="py-3 px-4 text-xs font-mono text-ink">
-                          {typeof log.matchScore === "number"
-                            ? `${(log.matchScore * 100).toFixed(1)}%`
-                            : "—"}
-                        </td>
-                        <td className="py-3 px-4 text-xs">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                              log.livenessPassed
-                                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                : "bg-rose-50 text-rose-700 border border-rose-200"
-                            }`}
-                          >
-                            {log.livenessPassed ? "Passed" : "Failed"}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-xs text-ink-muted max-w-xs truncate">
-                          {log.failureReason ||
-                            (Array.isArray(log.livenessChallenges) && log.livenessChallenges.length > 0
-                              ? `Challenges: ${log.livenessChallenges.join(", ")}`
-                              : "Live face verified")}
-                        </td>
-                        <td className="py-3 px-5 text-right text-xs text-ink-muted font-mono">
-                          {log.createdAt ? new Date(log.createdAt).toLocaleString() : "—"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {faceCameras.length > 0 && tab === "face" && (
-        <div className={tableCardClass}>
-          <div className={panelHeaderClass}>
-            <div>
-              <h4 className="text-xs font-semibold text-ink">Configured ONVIF / RTSP IP Cameras</h4>
-              <p className="text-[11px] text-ink-muted">
-                Available in the Camera Source selector inside Face Check-In / Kiosk mode.
-              </p>
-            </div>
-          </div>
-          <div className="divide-y divide-stone-100">
-            {faceCameras.map((cam: any) => (
-              <div key={cam.id} className="px-5 py-3 flex items-center justify-between gap-4 text-xs">
-                <div>
-                  <div className="font-medium text-ink">{cam.name}</div>
-                  <div className="text-[11px] text-ink-muted font-mono">
-                    {cam.rtspUrl || `${cam.onvifHost}:${cam.onvifPort}`} · {cam.branchName}
-                  </div>
-                </div>
-                {hasPermission("attendance", "delete") && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await apiFetch(`/api/attendance/face/cameras/${cam.id}`, {
-                        method: "DELETE",
-                      });
-                      onNotify("Camera removed");
-                      load();
-                    }}
-                    className="text-rose-600 hover:underline text-xs"
-                  >
-                    Remove
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <FaceCaptureModal
-        open={Boolean(enrollTarget)}
-        mode="ENROLL"
-        targetEmployeeId={enrollTarget?.id}
-        targetEmployeeName={enrollTarget?.name}
-        onClose={() => setEnrollTarget(null)}
-        onSuccess={async (result) => {
-          onNotify(result.message);
-          await load();
-        }}
-        onError={(msg) => onNotify(msg, "err")}
-      />
-
-      <FaceCaptureModal
-        open={Boolean(kioskModalMode)}
-        mode={kioskModalMode || "CHECK_IN"}
-        kioskMode
-        onClose={() => setKioskModalMode(null)}
-        onSuccess={async (result) => {
-          onNotify(result.message);
-          await load();
-        }}
-        onError={(msg) => onNotify(msg, "err")}
-      />
-
-      <Drawer
-        open={cameraDrawerOpen}
-        onClose={() => setCameraDrawerOpen(false)}
-        title="Add ONVIF / RTSP IP Camera"
-        subtitle="Connect an office entry IP camera for Face Attendance Kiosk"
-      >
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            try {
-              await apiFetch("/api/attendance/face/cameras", {
-                method: "POST",
-                body: JSON.stringify({
-                  ...cameraForm,
-                  onvifPort: Number(cameraForm.onvifPort) || 80,
-                  branchId: cameraForm.branchId ? Number(cameraForm.branchId) : null,
-                }),
-              });
-              onNotify("ONVIF / RTSP camera saved");
-              setCameraDrawerOpen(false);
-              setCameraForm({
-                name: "",
-                onvifHost: "",
-                onvifPort: 80,
-                rtspUrl: "",
-                username: "",
-                password: "",
-                branchId: "",
-              });
-              await load();
-            } catch (err: any) {
-              onNotify(err.message || "Failed to save camera", "err");
-            }
-          }}
-          className="space-y-4"
-        >
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Camera Name</label>
-            <input
-              type="text"
-              required
-              value={cameraForm.name}
-              onChange={(e) => setCameraForm({ ...cameraForm, name: e.target.value })}
-              placeholder="Main Lobby ONVIF Camera"
-              className={inputClass}
-            />
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">ONVIF Host / IP</label>
-              <input
-                type="text"
-                value={cameraForm.onvifHost}
-                onChange={(e) => setCameraForm({ ...cameraForm, onvifHost: e.target.value })}
-                placeholder="192.168.1.50"
-                className={inputClass}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Port</label>
-              <input
-                type="number"
-                value={cameraForm.onvifPort}
-                onChange={(e) => setCameraForm({ ...cameraForm, onvifPort: Number(e.target.value) })}
-                className={inputClass}
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              RTSP Stream URL (optional if Host IP set)
-            </label>
-            <input
-              type="text"
-              value={cameraForm.rtspUrl}
-              onChange={(e) => setCameraForm({ ...cameraForm, rtspUrl: e.target.value })}
-              placeholder="rtsp://192.168.1.50:554/Streaming/Channels/101"
-              className={`${inputClass} font-mono`}
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
-              <input
-                type="text"
-                value={cameraForm.username}
-                onChange={(e) => setCameraForm({ ...cameraForm, username: e.target.value })}
-                placeholder="admin"
-                className={inputClass}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
-              <input
-                type="password"
-                value={cameraForm.password}
-                onChange={(e) => setCameraForm({ ...cameraForm, password: e.target.value })}
-                className={inputClass}
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Branch</label>
-            <select
-              value={cameraForm.branchId}
-              onChange={(e) => setCameraForm({ ...cameraForm, branchId: e.target.value })}
-              className={inputClass}
-            >
-              <option value="">All Branches</option>
-              {meta.branches.map((b: any) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="pt-2 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setCameraDrawerOpen(false)}
-              className={secondaryBtnClass}
-            >
-              Cancel
-            </button>
-            <button type="submit" className={primaryBtnClass}>
-              Save Camera
-            </button>
-          </div>
-        </form>
-      </Drawer>
 
       {/* Manual Attendance Drawer */}
       <Drawer
