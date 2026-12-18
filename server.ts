@@ -4,7 +4,7 @@ import http from "http";
 import path from "path";
 import { Server as SocketIOServer } from "socket.io";
 import { createServer as createViteServer } from "vite";
-import { apiRateLimit } from "./src/server/middleware/auth.ts";
+import { apiRateLimit, authenticateBearerToken, type AuthContext } from "./src/server/middleware/auth.ts";
 import { setSocketServer } from "./src/server/services/realtime.ts";
 import authRoutes from "./src/server/routes/auth.ts";
 import rolesRoutes from "./src/server/routes/roles.ts";
@@ -17,6 +17,7 @@ import leaveRoutes from "./src/server/routes/leave.ts";
 import communicationRoutes from "./src/server/routes/communication.ts";
 import dashboardRoutes from "./src/server/routes/dashboard.ts";
 import docsRoutes from "./src/server/routes/docs.ts";
+import platformRoutes from "./src/server/routes/platform.ts";
 
 async function startServer() {
   const app = express();
@@ -30,11 +31,74 @@ async function startServer() {
   });
   setSocketServer(io);
 
+  io.use(async (socket, next) => {
+    const authToken =
+      typeof socket.handshake.auth?.token === "string"
+        ? socket.handshake.auth.token.trim()
+        : typeof socket.handshake.headers?.authorization === "string" &&
+          socket.handshake.headers.authorization.startsWith("Bearer ")
+        ? socket.handshake.headers.authorization.slice(7).trim()
+        : "";
+
+    if (!authToken) {
+      return next(new Error("Unauthorized: Missing authentication token"));
+    }
+
+    const requestedTenant =
+      socket.handshake.auth?.tenantId !== undefined
+        ? String(socket.handshake.auth.tenantId)
+        : undefined;
+
+    const verified = await authenticateBearerToken(authToken, requestedTenant);
+    if (!verified.ok) {
+      return next(new Error(verified.error));
+    }
+    if (verified.auth.mustChangePassword && !verified.auth.isPlatformAdmin) {
+      return next(new Error("Password change required before accessing real-time workspace."));
+    }
+
+    socket.data.auth = verified.auth;
+    next();
+  });
+
   io.on("connection", (socket) => {
-    socket.on("join", (payload: { tenantId?: number; userId?: number }) => {
-      if (payload?.tenantId) socket.join(`tenant:${payload.tenantId}`);
-      if (payload?.userId) socket.join(`user:${payload.userId}`);
-    });
+    const auth = socket.data.auth as AuthContext | undefined;
+    if (!auth) {
+      socket.disconnect(true);
+      return;
+    }
+
+    // Automatically join only server-verified tenant & user rooms
+    socket.join(`tenant:${auth.tenantId}`);
+    socket.join(`user:${auth.userId}`);
+
+    socket.on(
+      "join",
+      (
+        payload: { tenantId?: number; userId?: number } | undefined,
+        ack?: (res: { ok: boolean; error?: string }) => void
+      ) => {
+        if (payload?.userId !== undefined && payload.userId !== auth.userId) {
+          ack?.({ ok: false, error: "Forbidden: Cannot join another user's room." });
+          return;
+        }
+        if (
+          payload?.tenantId !== undefined &&
+          payload.tenantId !== auth.tenantId &&
+          !auth.isPlatformAdmin
+        ) {
+          ack?.({ ok: false, error: "Forbidden: Cross-tenant room access denied." });
+          return;
+        }
+        if (payload?.tenantId && auth.isPlatformAdmin) {
+          socket.join(`tenant:${payload.tenantId}`);
+        } else {
+          socket.join(`tenant:${auth.tenantId}`);
+        }
+        socket.join(`user:${auth.userId}`);
+        ack?.({ ok: true });
+      }
+    );
   });
 
   app.use(express.json({ limit: "2mb" }));
@@ -51,6 +115,7 @@ async function startServer() {
   app.use("/api/leave", leaveRoutes);
   app.use("/api/communication", communicationRoutes);
   app.use("/api/dashboard", dashboardRoutes);
+  app.use("/api/platform", platformRoutes);
   app.use("/api", docsRoutes);
 
   app.get("/api/health", (_req, res) => {

@@ -1,9 +1,12 @@
+import crypto from "node:crypto";
+import bcrypt from "bcryptjs";
 import { Router } from "express";
-import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
   attendanceRecords,
+  auditLogs,
   branches,
   departments,
   designations,
@@ -13,22 +16,243 @@ import {
   leaveBalances,
   leaveRequests,
   leaveTypes,
+  platformAdmins,
+  roles,
   users,
+  userSessions,
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  canAssignRoleSlug,
+  isTenantWideScope,
+  PRIVILEGED_ASSIGNMENT_SLUGS,
   requireAuth,
   requirePermission,
+  resolveAccessScope,
 } from "../middleware/auth.ts";
 import { recordAuditLog } from "../services/realtime.ts";
 
 const router = Router();
 router.use(requireAuth);
 
+interface TenantRefInput {
+  branchId?: number | null;
+  departmentId?: number | null;
+  designationId?: number | null;
+  reportingManagerId?: number | null;
+}
+
+async function validateTenantReferences(
+  tid: number,
+  refs: TenantRefInput,
+  currentEmpId?: number,
+): Promise<{ status: number; error: string } | null> {
+  if (refs.branchId !== undefined && refs.branchId !== null) {
+    const [branch] = await db
+      .select({ id: branches.id })
+      .from(branches)
+      .where(and(eq(branches.id, refs.branchId), eq(branches.tenantId, tid)))
+      .limit(1);
+    if (!branch) {
+      return { status: 400, error: "Selected branch does not belong to this organization" };
+    }
+  }
+
+  if (refs.departmentId !== undefined && refs.departmentId !== null) {
+    const [dept] = await db
+      .select({ id: departments.id })
+      .from(departments)
+      .where(and(eq(departments.id, refs.departmentId), eq(departments.tenantId, tid)))
+      .limit(1);
+    if (!dept) {
+      return { status: 400, error: "Selected department does not belong to this organization" };
+    }
+  }
+
+  if (refs.designationId !== undefined && refs.designationId !== null) {
+    const [desig] = await db
+      .select({ id: designations.id })
+      .from(designations)
+      .where(and(eq(designations.id, refs.designationId), eq(designations.tenantId, tid)))
+      .limit(1);
+    if (!desig) {
+      return { status: 400, error: "Selected designation does not belong to this organization" };
+    }
+  }
+
+  if (refs.reportingManagerId !== undefined && refs.reportingManagerId !== null) {
+    if (currentEmpId !== undefined && refs.reportingManagerId === currentEmpId) {
+      return { status: 400, error: "An employee cannot be their own reporting manager" };
+    }
+
+    const [manager] = await db
+      .select({
+        id: employees.id,
+        employmentStatus: employees.employmentStatus,
+        reportingManagerId: employees.reportingManagerId,
+      })
+      .from(employees)
+      .where(and(eq(employees.id, refs.reportingManagerId), eq(employees.tenantId, tid)))
+      .limit(1);
+
+    if (!manager) {
+      return { status: 400, error: "Selected reporting manager does not belong to this organization" };
+    }
+
+    if (manager.employmentStatus === "inactive") {
+      return { status: 400, error: "Cannot assign an inactive employee as reporting manager" };
+    }
+
+    if (currentEmpId !== undefined) {
+      const visited = new Set<number>([currentEmpId, refs.reportingManagerId]);
+      let nextManagerId = manager.reportingManagerId;
+      while (nextManagerId !== null && nextManagerId !== undefined) {
+        if (nextManagerId === currentEmpId) {
+          return { status: 400, error: "Reporting manager assignment would create a reporting cycle" };
+        }
+        if (visited.has(nextManagerId)) {
+          break;
+        }
+        visited.add(nextManagerId);
+        const [ancestor] = await db
+          .select({ reportingManagerId: employees.reportingManagerId })
+          .from(employees)
+          .where(and(eq(employees.id, nextManagerId), eq(employees.tenantId, tid)))
+          .limit(1);
+        nextManagerId = ancestor?.reportingManagerId ?? null;
+      }
+    }
+  }
+
+  return null;
+}
+
+async function checkDuplicateEmployeeEmail(
+  tid: number,
+  rawEmail: string,
+  excludeEmpId?: number,
+): Promise<{ status: number; error: string } | null> {
+  const cleanEmail = rawEmail.trim().toLowerCase();
+  if (!cleanEmail) return null;
+
+  const conditions = [
+    eq(employees.tenantId, tid),
+    sql`LOWER(TRIM(${employees.email})) = ${cleanEmail}`,
+  ];
+  if (excludeEmpId !== undefined) {
+    conditions.push(ne(employees.id, excludeEmpId));
+  }
+
+  const [dup] = await db
+    .select({ id: employees.id })
+    .from(employees)
+    .where(and(...conditions))
+    .limit(1);
+
+  if (dup) {
+    return { status: 409, error: "An employee with this email already exists in this organization" };
+  }
+  return null;
+}
+
+function generateSecureTempPassword(): string {
+  return `${crypto.randomBytes(10).toString("base64url")}A1!`;
+}
+
+async function resolveProvisionRole(
+  tid: number,
+  requestedRoleId: number | null | undefined,
+  auth: NonNullable<AuthRequest["auth"]>,
+): Promise<{ ok: true; role: typeof roles.$inferSelect } | { ok: false; status: number; error: string }> {
+  let targetRole: typeof roles.$inferSelect | undefined;
+
+  if (requestedRoleId !== undefined && requestedRoleId !== null) {
+    const [found] = await db
+      .select()
+      .from(roles)
+      .where(eq(roles.id, requestedRoleId))
+      .limit(1);
+
+    if (!found) {
+      return { ok: false, status: 404, error: "Selected role was not found." };
+    }
+    if (found.tenantId !== tid) {
+      return { ok: false, status: 403, error: "Forbidden: Cross-tenant role assignment is not allowed." };
+    }
+    targetRole = found;
+  } else {
+    const [defaultEmpRole] = await db
+      .select()
+      .from(roles)
+      .where(and(eq(roles.tenantId, tid), eq(roles.slug, "employee")))
+      .limit(1);
+
+    if (!defaultEmpRole) {
+      return { ok: false, status: 400, error: "Default employee role was not found for this organization." };
+    }
+    targetRole = defaultEmpRole;
+  }
+
+  const assignCheck = canAssignRoleSlug(auth, targetRole.slug);
+  if (!assignCheck.ok) {
+    return {
+      ok: false,
+      status: 403,
+      error: assignCheck.error,
+    };
+  }
+
+  return { ok: true, role: targetRole };
+}
+
+async function checkDuplicateUserEmail(
+  tid: number,
+  cleanEmail: string,
+): Promise<{ status: number; error: string } | null> {
+  const [dupUser] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.tenantId, tid), sql`LOWER(TRIM(${users.email})) = ${cleanEmail}`))
+    .limit(1);
+
+  if (dupUser) {
+    return { status: 409, error: "A user account with this email already exists in this organization" };
+  }
+  return null;
+}
+
+function canManageEmployeeAccounts(auth: NonNullable<AuthRequest["auth"]>): boolean {
+  return (
+    auth.isPlatformAdmin ||
+    auth.roleSlug === "org_owner" ||
+    auth.roleSlug === "super_admin" ||
+    Boolean(auth.permissions?.employees?.create)
+  );
+}
+
 // Paginated, searchable, filterable, sortable Employee Directory
 router.get("/", requirePermission("employees", "read"), async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
+    const managerScoped = !isTenantWideScope(req.auth!);
+    if (managerScoped && !req.auth!.employeeId) {
+      const [deptList, branchList, desigList] = await Promise.all([
+        db.select().from(departments).where(eq(departments.tenantId, tid)),
+        db.select().from(branches).where(eq(branches.tenantId, tid)),
+        db.select().from(designations).where(eq(designations.tenantId, tid)),
+      ]);
+      return res.json({
+        employees: [],
+        pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 },
+        meta: {
+          departments: deptList,
+          branches: branchList,
+          designations: desigList,
+          managers: [],
+        },
+      });
+    }
+
     const search = String(req.query.search || "").trim();
     const departmentId = req.query.departmentId ? Number(req.query.departmentId) : null;
     const branchId = req.query.branchId ? Number(req.query.branchId) : null;
@@ -40,6 +264,9 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
     const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize || 10)));
 
     const conditions = [eq(employees.tenantId, tid)];
+    if (managerScoped && req.auth!.employeeId) {
+      conditions.push(eq(employees.reportingManagerId, req.auth!.employeeId));
+    }
     if (departmentId) conditions.push(eq(employees.departmentId, departmentId));
     if (branchId) conditions.push(eq(employees.branchId, branchId));
     if (status && status !== "all") conditions.push(eq(employees.employmentStatus, status));
@@ -115,7 +342,9 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
         departments: deptList,
         branches: branchList,
         designations: desigList,
-        managers: allEmps,
+        managers: managerScoped
+          ? allEmps.filter((e) => e.id === req.auth!.employeeId)
+          : allEmps,
       },
     });
   } catch (err) {
@@ -128,10 +357,21 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
 router.get("/export", requirePermission("employees", "export"), async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
+    const managerScoped = !isTenantWideScope(req.auth!);
+    if (managerScoped && !req.auth!.employeeId) {
+      return res.status(403).json({
+        error: "Forbidden: No employee profile is linked to your manager account.",
+      });
+    }
+
     const rows = await db
       .select()
       .from(employees)
-      .where(eq(employees.tenantId, tid))
+      .where(
+        managerScoped && req.auth!.employeeId
+          ? and(eq(employees.tenantId, tid), eq(employees.reportingManagerId, req.auth!.employeeId))
+          : eq(employees.tenantId, tid)
+      )
       .orderBy(asc(employees.employeeCode));
 
     const [deptList, branchList, desigList] = await Promise.all([
@@ -189,7 +429,12 @@ router.get("/:id", async (req: AuthRequest, res) => {
     const empId = Number(req.params.id);
 
     // Allow employees to view their own record via ESS even without directory permission
-    if (req.auth!.employeeId !== empId && req.auth!.roleSlug !== "super_admin") {
+    if (
+      req.auth!.employeeId !== empId &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner" &&
+      req.auth!.roleSlug !== "super_admin"
+    ) {
       const canReadEmployees = req.auth!.permissions?.employees?.read;
       if (!canReadEmployees) {
         return res.status(403).json({ error: "Forbidden" });
@@ -204,6 +449,17 @@ router.get("/:id", async (req: AuthRequest, res) => {
 
     if (!emp) {
       return res.status(404).json({ error: "Employee not found" });
+    }
+
+    const scope = resolveAccessScope(req.auth!);
+    if (
+      (scope === "manager_mss" || scope === "employee_ess") &&
+      emp.id !== req.auth!.employeeId &&
+      !(scope === "manager_mss" && req.auth!.employeeId && emp.reportingManagerId === req.auth!.employeeId)
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: You can only view your own profile or your direct reports.",
+      });
     }
 
     const [
@@ -323,8 +579,10 @@ const createEmployeeSchema = z.object({
   designationId: z.number().int().positive().nullable().optional(),
   reportingManagerId: z.number().int().positive().nullable().optional(),
   employmentType: z.enum(["full_time", "part_time", "contract", "intern"]).default("full_time"),
-  employmentStatus: z.enum(["active", "probation", "on_leave", "inactive"]).default("active"),
+  employmentStatus: z.enum(["active", "probation", "notice_period", "on_leave", "inactive"]).default("active"),
   probationEndDate: z.string().optional(),
+  createLogin: z.boolean().optional(),
+  roleId: z.number().int().positive().nullable().optional(),
 });
 
 router.post("/", requirePermission("employees", "create"), async (req: AuthRequest, res) => {
@@ -334,65 +592,524 @@ router.post("/", requirePermission("employees", "create"), async (req: AuthReque
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid employee fields" });
     }
     const tid = req.auth!.tenantId;
+    const { createLogin, roleId: requestedRoleId, ...employeeFields } = parsed.data;
+    const cleanEmail = employeeFields.email.trim().toLowerCase();
 
-    const [created] = await db
-      .insert(employees)
-      .values({
-        tenantId: tid,
-        ...parsed.data,
-        avatarUrl: parsed.data.avatarUrl ? parsed.data.avatarUrl : null,
-        email: parsed.data.email.trim().toLowerCase(),
-        isDemo: false,
-      })
-      .returning();
-
-    // Initialize leave balances for current year
-    const tenantLeaveTypes = await db
-      .select()
-      .from(leaveTypes)
-      .where(eq(leaveTypes.tenantId, tid));
-
-    const year = new Date().getFullYear();
-    if (tenantLeaveTypes.length > 0) {
-      await db.insert(leaveBalances).values(
-        tenantLeaveTypes.map((lt) => ({
-          tenantId: tid,
-          employeeId: created.id,
-          leaveTypeId: lt.id,
-          year,
-          allocated: lt.annualAllocation,
-          used: "0.0",
-          pending: "0.0",
-          carriedForward: "0.0",
-        }))
-      );
+    const refError = await validateTenantReferences(tid, employeeFields);
+    if (refError) {
+      return res.status(refError.status).json({ error: refError.error });
     }
 
-    await db.insert(employmentHistory).values({
-      tenantId: tid,
-      employeeId: created.id,
-      eventType: "hired",
-      description: `Added employee ${created.fullName} (${created.employeeCode})`,
-      newValue: created.employmentStatus,
-      effectiveDate: created.dateOfJoining,
-      createdBy: req.auth!.userId,
+    const dupEmailError = await checkDuplicateEmployeeEmail(tid, cleanEmail);
+    if (dupEmailError) {
+      return res.status(dupEmailError.status).json({ error: dupEmailError.error });
+    }
+
+    let resolvedRole: typeof roles.$inferSelect | null = null;
+    let tempPassword: string | null = null;
+    let passwordHash: string | null = null;
+
+    if (createLogin) {
+      const dupUserError = await checkDuplicateUserEmail(tid, cleanEmail);
+      if (dupUserError) {
+        return res.status(dupUserError.status).json({ error: dupUserError.error });
+      }
+
+      const roleResult = await resolveProvisionRole(tid, requestedRoleId, req.auth!);
+      if (!roleResult.ok) {
+        return res.status(roleResult.status).json({ error: roleResult.error });
+      }
+      resolvedRole = roleResult.role;
+      tempPassword = generateSecureTempPassword();
+      passwordHash = await bcrypt.hash(tempPassword, 10);
+    }
+
+    const result = await db.transaction(async (tx) => {
+      let createdUser: typeof users.$inferSelect | null = null;
+
+      if (createLogin && resolvedRole && passwordHash) {
+        const [u] = await tx
+          .insert(users)
+          .values({
+            uid: `usr-${crypto.randomUUID()}`,
+            tenantId: tid,
+            roleId: resolvedRole.id,
+            email: cleanEmail,
+            mobile: employeeFields.phone || null,
+            passwordHash,
+            fullName: employeeFields.fullName.trim(),
+            isActive: true,
+            mustChangePassword: true,
+            isDemo: false,
+          })
+          .returning();
+        createdUser = u;
+      }
+
+      const [created] = await tx
+        .insert(employees)
+        .values({
+          tenantId: tid,
+          userId: createdUser ? createdUser.id : null,
+          ...employeeFields,
+          avatarUrl: employeeFields.avatarUrl ? employeeFields.avatarUrl : null,
+          email: cleanEmail,
+          isDemo: false,
+        })
+        .returning();
+
+      const tenantLeaveTypes = await tx
+        .select()
+        .from(leaveTypes)
+        .where(eq(leaveTypes.tenantId, tid));
+
+      const year = new Date().getFullYear();
+      if (tenantLeaveTypes.length > 0) {
+        await tx.insert(leaveBalances).values(
+          tenantLeaveTypes.map((lt) => ({
+            tenantId: tid,
+            employeeId: created.id,
+            leaveTypeId: lt.id,
+            year,
+            allocated: lt.annualAllocation,
+            used: "0.0",
+            pending: "0.0",
+            carriedForward: "0.0",
+          })),
+        );
+      }
+
+      await tx.insert(employmentHistory).values({
+        tenantId: tid,
+        employeeId: created.id,
+        eventType: "hired",
+        description: `Added employee ${created.fullName} (${created.employeeCode})`,
+        newValue: created.employmentStatus,
+        effectiveDate: created.dateOfJoining,
+        createdBy: req.auth!.userId,
+      });
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.created",
+        resourceType: "employee",
+        resourceId: String(created.id),
+        details: {
+          employeeCode: created.employeeCode,
+          fullName: created.fullName,
+          loginProvisioned: Boolean(createdUser),
+          ...(createdUser ? { userId: createdUser.id, roleId: createdUser.roleId } : {}),
+        },
+        ipAddress: req.ip || null,
+      });
+
+      return { created, createdUser };
     });
 
-    await recordAuditLog({
-      tenantId: tid,
-      actorUserId: req.auth!.userId,
-      actorName: req.auth!.fullName,
-      action: "employee.created",
-      resourceType: "employee",
-      resourceId: created.id,
-      details: { employeeCode: created.employeeCode, fullName: created.fullName },
-      ipAddress: req.ip,
-    });
+    if (result.createdUser && tempPassword) {
+      return res.status(201).json({
+        employee: result.created,
+        user: {
+          id: result.createdUser.id,
+          email: result.createdUser.email,
+          roleId: result.createdUser.roleId,
+          mustChangePassword: result.createdUser.mustChangePassword,
+          isActive: result.createdUser.isActive,
+        },
+        temporaryPassword: tempPassword,
+      });
+    }
 
-    res.status(201).json({ employee: created });
+    res.status(201).json({ employee: result.created });
   } catch (err) {
     console.error("Create employee failed:", err);
     res.status(500).json({ error: "Failed to create employee. Employee code may already exist." });
+  }
+});
+
+const provisionAccessSchema = z.object({
+  roleId: z.number().int().positive().nullable().optional(),
+});
+
+router.post("/:id/provision-access", requirePermission("employees", "create"), async (req: AuthRequest, res) => {
+  try {
+    if (!canManageEmployeeAccounts(req.auth!)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const tid = req.auth!.tenantId;
+    const empId = Number(req.params.id);
+    if (!Number.isInteger(empId) || empId <= 0) {
+      return res.status(400).json({ error: "Invalid employee ID" });
+    }
+
+    const parsed = provisionAccessSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid request payload" });
+    }
+
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+      .limit(1);
+
+    if (!emp) {
+      return res.status(404).json({ error: "Employee not found" });
+    }
+
+    const scope = resolveAccessScope(req.auth!);
+    if (
+      (scope === "manager_mss" || scope === "employee_ess") &&
+      emp.id !== req.auth!.employeeId &&
+      !(scope === "manager_mss" && req.auth!.employeeId && emp.reportingManagerId === req.auth!.employeeId)
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: You can only view your own profile or your direct reports.",
+      });
+    }
+
+    if (emp.userId !== null) {
+      return res.status(409).json({
+        error: "Employee already has a linked login account. Use reset-login to issue new credentials.",
+      });
+    }
+
+    const cleanEmail = (emp.email || "").trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ error: "Employee must have a valid email address before provisioning login access." });
+    }
+
+    const dupUserError = await checkDuplicateUserEmail(tid, cleanEmail);
+    if (dupUserError) {
+      return res.status(dupUserError.status).json({ error: dupUserError.error });
+    }
+
+    const roleResult = await resolveProvisionRole(tid, parsed.data.roleId, req.auth!);
+    if (!roleResult.ok) {
+      return res.status(roleResult.status).json({ error: roleResult.error });
+    }
+
+    const tempPassword = generateSecureTempPassword();
+    const passwordHash = await bcrypt.hash(tempPassword, 10);
+
+    const createdUser = await db.transaction(async (tx) => {
+      const [freshEmp] = await tx
+        .select({ id: employees.id, userId: employees.userId })
+        .from(employees)
+        .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+        .limit(1);
+
+      if (!freshEmp || freshEmp.userId !== null) {
+        throw Object.assign(new Error("ALREADY_LINKED"), { code: "ALREADY_LINKED" });
+      }
+
+      const [u] = await tx
+        .insert(users)
+        .values({
+          uid: `usr-${crypto.randomUUID()}`,
+          tenantId: tid,
+          roleId: roleResult.role.id,
+          email: cleanEmail,
+          mobile: emp.phone || null,
+          passwordHash,
+          fullName: emp.fullName.trim(),
+          isActive: true,
+          mustChangePassword: true,
+          isDemo: false,
+        })
+        .returning();
+
+      const updatedRows = await tx
+        .update(employees)
+        .set({ userId: u.id })
+        .where(and(eq(employees.id, empId), eq(employees.tenantId, tid), isNull(employees.userId)))
+        .returning({ id: employees.id });
+
+      if (updatedRows.length === 0) {
+        throw Object.assign(new Error("ALREADY_LINKED"), { code: "ALREADY_LINKED" });
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.access_provisioned",
+        resourceType: "employee",
+        resourceId: String(empId),
+        details: { userId: u.id, roleId: u.roleId, email: u.email },
+        ipAddress: req.ip || null,
+      });
+
+      return u;
+    });
+
+    return res.status(201).json({
+      employeeId: emp.id,
+      user: {
+        id: createdUser.id,
+        email: createdUser.email,
+        roleId: createdUser.roleId,
+        mustChangePassword: createdUser.mustChangePassword,
+        isActive: createdUser.isActive,
+      },
+      temporaryPassword: tempPassword,
+    });
+  } catch (err: any) {
+    if (err?.code === "ALREADY_LINKED") {
+      return res.status(409).json({
+        error: "Employee already has a linked login account. Use reset-login to issue new credentials.",
+      });
+    }
+    console.error("Provision employee access failed:", err);
+    return res.status(500).json({ error: "Failed to provision employee login access" });
+  }
+});
+
+router.post("/:id/reset-login", requirePermission("employees", "create"), async (req: AuthRequest, res) => {
+  try {
+    if (!canManageEmployeeAccounts(req.auth!)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const tid = req.auth!.tenantId;
+    const empId = Number(req.params.id);
+    if (!Number.isInteger(empId) || empId <= 0) {
+      return res.status(400).json({ error: "Invalid employee ID" });
+    }
+
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+      .limit(1);
+
+    if (!emp) {
+      return res.status(404).json({ error: "Employee not found" });
+    }
+
+    const scope = resolveAccessScope(req.auth!);
+    if (
+      (scope === "manager_mss" || scope === "employee_ess") &&
+      emp.id !== req.auth!.employeeId &&
+      !(scope === "manager_mss" && req.auth!.employeeId && emp.reportingManagerId === req.auth!.employeeId)
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: You can only view your own profile or your direct reports.",
+      });
+    }
+    if (!emp.userId) {
+      return res.status(400).json({ error: "Employee does not have a linked login account yet." });
+    }
+
+    const [linkedUser] = await db
+      .select()
+      .from(users)
+      .where(and(eq(users.id, emp.userId), eq(users.tenantId, tid)))
+      .limit(1);
+
+    if (!linkedUser) {
+      return res.status(404).json({ error: "Linked user account not found" });
+    }
+
+    const [platformRow] = await db
+      .select({ id: platformAdmins.id })
+      .from(platformAdmins)
+      .where(eq(platformAdmins.userId, linkedUser.id))
+      .limit(1);
+
+    if (platformRow) {
+      return res.status(403).json({ error: "Forbidden: Platform admin accounts cannot be reset here." });
+    }
+
+    const [linkedRole] = await db
+      .select({ slug: roles.slug })
+      .from(roles)
+      .where(and(eq(roles.id, linkedUser.roleId), eq(roles.tenantId, tid)))
+      .limit(1);
+
+    if (
+      linkedRole &&
+      PRIVILEGED_ASSIGNMENT_SLUGS.has(linkedRole.slug) &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner"
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: Only an Organisation Owner or Platform Admin can reset this account.",
+      });
+    }
+
+    const tempPassword = generateSecureTempPassword();
+    const passwordHash = await bcrypt.hash(tempPassword, 10);
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({ passwordHash, mustChangePassword: true })
+        .where(and(eq(users.id, linkedUser.id), eq(users.tenantId, tid)));
+
+      await tx
+        .update(userSessions)
+        .set({ revokedAt: new Date() })
+        .where(
+          and(
+            eq(userSessions.userId, linkedUser.id),
+            eq(userSessions.tenantId, tid),
+            isNull(userSessions.revokedAt),
+          ),
+        );
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.login_reset",
+        resourceType: "employee",
+        resourceId: String(empId),
+        details: { userId: linkedUser.id },
+        ipAddress: req.ip || null,
+      });
+    });
+
+    return res.json({
+      employeeId: emp.id,
+      userId: linkedUser.id,
+      mustChangePassword: true,
+      temporaryPassword: tempPassword,
+    });
+  } catch (err) {
+    console.error("Reset employee login failed:", err);
+    return res.status(500).json({ error: "Failed to reset employee login credentials" });
+  }
+});
+
+const accountStatusSchema = z.object({
+  isActive: z.boolean(),
+});
+
+router.patch("/:id/account-status", requirePermission("employees", "update"), async (req: AuthRequest, res) => {
+  try {
+    if (!canManageEmployeeAccounts(req.auth!)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const tid = req.auth!.tenantId;
+    const empId = Number(req.params.id);
+    if (!Number.isInteger(empId) || empId <= 0) {
+      return res.status(400).json({ error: "Invalid employee ID" });
+    }
+
+    const parsed = accountStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid account status payload" });
+    }
+
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+      .limit(1);
+
+    if (!emp) {
+      return res.status(404).json({ error: "Employee not found" });
+    }
+
+    const scope = resolveAccessScope(req.auth!);
+    if (
+      (scope === "manager_mss" || scope === "employee_ess") &&
+      emp.id !== req.auth!.employeeId &&
+      !(scope === "manager_mss" && req.auth!.employeeId && emp.reportingManagerId === req.auth!.employeeId)
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: You can only view your own profile or your direct reports.",
+      });
+    }
+    if (!emp.userId) {
+      return res.status(400).json({ error: "Employee does not have a linked login account." });
+    }
+
+    const [linkedUser] = await db
+      .select()
+      .from(users)
+      .where(and(eq(users.id, emp.userId), eq(users.tenantId, tid)))
+      .limit(1);
+
+    if (!linkedUser) {
+      return res.status(404).json({ error: "Linked user account not found" });
+    }
+
+    if (linkedUser.id === req.auth!.userId && !parsed.data.isActive) {
+      return res.status(400).json({ error: "You cannot deactivate your own active login account." });
+    }
+
+    const [platformRow] = await db
+      .select({ id: platformAdmins.id })
+      .from(platformAdmins)
+      .where(eq(platformAdmins.userId, linkedUser.id))
+      .limit(1);
+
+    if (platformRow) {
+      return res.status(403).json({ error: "Forbidden: Platform admin accounts cannot be modified here." });
+    }
+
+    const [linkedRole] = await db
+      .select({ slug: roles.slug })
+      .from(roles)
+      .where(and(eq(roles.id, linkedUser.roleId), eq(roles.tenantId, tid)))
+      .limit(1);
+
+    if (
+      linkedRole &&
+      PRIVILEGED_ASSIGNMENT_SLUGS.has(linkedRole.slug) &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner"
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: Only an Organisation Owner or Platform Admin can modify this account's status.",
+      });
+    }
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({ isActive: parsed.data.isActive })
+        .where(and(eq(users.id, linkedUser.id), eq(users.tenantId, tid)));
+
+      if (!parsed.data.isActive) {
+        await tx
+          .update(userSessions)
+          .set({ revokedAt: new Date() })
+          .where(
+            and(
+              eq(userSessions.userId, linkedUser.id),
+              eq(userSessions.tenantId, tid),
+              isNull(userSessions.revokedAt),
+            ),
+          );
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: parsed.data.isActive ? "employee.account_activated" : "employee.account_deactivated",
+        resourceType: "employee",
+        resourceId: String(empId),
+        details: { userId: linkedUser.id, isActive: parsed.data.isActive },
+        ipAddress: req.ip || null,
+      });
+    });
+
+    return res.json({
+      employeeId: emp.id,
+      userId: linkedUser.id,
+      isActive: parsed.data.isActive,
+    });
+  } catch (err) {
+    console.error("Update employee account status failed:", err);
+    return res.status(500).json({ error: "Failed to update employee account status" });
   }
 });
 
@@ -417,8 +1134,24 @@ router.put("/:id", requirePermission("employees", "update"), async (req: AuthReq
       return res.status(400).json({ error: allowed.error.issues[0]?.message || "Invalid update fields" });
     }
 
+    const refError = await validateTenantReferences(tid, allowed.data, empId);
+    if (refError) {
+      return res.status(refError.status).json({ error: refError.error });
+    }
+
+    const normalizedEmail =
+      allowed.data.email !== undefined ? allowed.data.email.trim().toLowerCase() : undefined;
+
+    if (normalizedEmail !== undefined) {
+      const dupEmailError = await checkDuplicateEmployeeEmail(tid, normalizedEmail, empId);
+      if (dupEmailError) {
+        return res.status(dupEmailError.status).json({ error: dupEmailError.error });
+      }
+    }
+
     const updatePayload = {
       ...allowed.data,
+      ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
       ...(allowed.data.avatarUrl !== undefined
         ? { avatarUrl: allowed.data.avatarUrl ? allowed.data.avatarUrl : null }
         : {}),
@@ -593,7 +1326,13 @@ router.post("/bulk-import", requirePermission("employees", "create"), async (req
 router.post("/:id/documents", async (req: AuthRequest, res) => {
   try {
     const empId = Number(req.params.id);
-    if (req.auth!.employeeId !== empId && !req.auth!.permissions?.employees?.update && req.auth!.roleSlug !== "super_admin") {
+    if (
+      req.auth!.employeeId !== empId &&
+      !req.auth!.permissions?.employees?.update &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner" &&
+      req.auth!.roleSlug !== "super_admin"
+    ) {
       return res.status(403).json({ error: "Forbidden" });
     }
 

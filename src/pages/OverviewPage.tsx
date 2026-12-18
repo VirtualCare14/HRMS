@@ -312,9 +312,9 @@ export const OverviewPage: React.FC<{
               {todayFormatted} · Isolation active across {data.kpis.totalOrganizations} organizations
             </p>
           </div>
-          <button type="button" onClick={() => setNewOrgOpen(true)} className={`relative ${heroPrimaryBtnClass}`}>
+          <button type="button" onClick={() => onNavigate("platform_orgs")} className={`relative ${heroPrimaryBtnClass}`}>
             <Plus className="w-3.5 h-3.5 text-primary" />
-            New Organization
+            Manage Organisations
           </button>
         </div>
 
@@ -360,11 +360,11 @@ export const OverviewPage: React.FC<{
         <QuickActionsRow
           actions={[
             {
-              label: "New Organization",
-              hint: "Provision tenant",
+              label: "Manage Organisations",
+              hint: "Create, edit & suspend",
               icon: Building2,
               tone: "indigo",
-              onClick: () => setNewOrgOpen(true),
+              onClick: () => onNavigate("platform_orgs"),
             },
             {
               label: "Manage Roles",

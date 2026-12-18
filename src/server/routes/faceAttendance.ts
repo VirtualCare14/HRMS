@@ -192,7 +192,7 @@ router.get("/status", async (req: AuthRequest, res) => {
     const canManageOthers =
       req.auth!.permissions?.attendance?.read ||
       req.auth!.permissions?.employees?.read ||
-      req.auth!.roleSlug === "super_admin";
+      req.auth!.isPlatformAdmin || req.auth!.roleSlug === "org_owner";
 
     const targetEmpId =
       requestedEmpId && canManageOthers ? requestedEmpId : req.auth!.employeeId;
@@ -248,7 +248,7 @@ router.post("/challenge", async (req: AuthRequest, res) => {
     const canActOnBehalf =
       req.auth!.permissions?.employees?.update ||
       req.auth!.permissions?.attendance?.create ||
-      req.auth!.roleSlug === "super_admin";
+      req.auth!.isPlatformAdmin || req.auth!.roleSlug === "org_owner";
 
     const kioskMode = Boolean(parsed.data.kioskMode && canActOnBehalf);
 
@@ -339,7 +339,7 @@ router.post("/enroll", async (req: AuthRequest, res) => {
     const canEnrollOthers =
       req.auth!.permissions?.employees?.update ||
       req.auth!.permissions?.attendance?.create ||
-      req.auth!.roleSlug === "super_admin";
+      req.auth!.isPlatformAdmin || req.auth!.roleSlug === "org_owner";
 
     const targetEmpId =
       parsed.data.employeeId && canEnrollOthers ? parsed.data.employeeId : req.auth!.employeeId;
@@ -452,7 +452,7 @@ router.post("/verify-punch", async (req: AuthRequest, res) => {
     const canActOnBehalf =
       req.auth!.permissions?.employees?.update ||
       req.auth!.permissions?.attendance?.create ||
-      req.auth!.roleSlug === "super_admin";
+      req.auth!.isPlatformAdmin || req.auth!.roleSlug === "org_owner";
 
     const limitErr = checkFailedAttemptLimit(tid, req.auth!.userId);
     if (limitErr) {

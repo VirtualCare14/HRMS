@@ -51,8 +51,8 @@ router.get("/overview", async (req: AuthRequest, res) => {
       return d.toISOString().slice(0, 10);
     };
 
-    // Super Admin platform-level dashboard + current tenant context
-    if (roleSlug === "super_admin") {
+    // Platform Super Admin platform-level dashboard + current tenant context
+    if (req.auth!.isPlatformAdmin) {
       const [allTenants, allUsers, allEmps, recentLogs] = await Promise.all([
         db.select().from(tenants),
         db.select().from(users),
@@ -805,7 +805,10 @@ router.get("/workspace", async (req: AuthRequest, res) => {
       : [];
 
     // Team (MSS) — strictly employees reporting to current user (or all for HR/Admin preview)
-    const isManagerOrAdmin = Boolean(req.auth!.permissions?.mss?.read) || req.auth!.roleSlug === "super_admin";
+    const isManagerOrAdmin =
+      Boolean(req.auth!.permissions?.mss?.read) ||
+      req.auth!.isPlatformAdmin ||
+      req.auth!.roleSlug === "org_owner";
     const directReports = empList.filter((e) => e.reportingManagerId === empId);
     const teamIds = new Set(directReports.map((e) => e.id));
 
@@ -890,7 +893,9 @@ router.get("/workspace", async (req: AuthRequest, res) => {
       shifts: shiftList,
       leaveTypes: leaveTypeList,
       employees:
-        req.auth!.roleSlug === "super_admin" || Boolean(req.auth!.permissions?.leave?.create)
+        req.auth!.isPlatformAdmin ||
+        req.auth!.roleSlug === "org_owner" ||
+        Boolean(req.auth!.permissions?.leave?.create)
           ? empList.map((e) => ({
               id: e.id,
               fullName: e.fullName,
@@ -950,7 +955,11 @@ router.get("/search", async (req: AuthRequest, res) => {
 
     const results: Array<{ type: string; id: number; title: string; subtitle: string; route: string }> = [];
 
-    if (req.auth!.permissions?.employees?.read || req.auth!.roleSlug === "super_admin") {
+    if (
+      req.auth!.permissions?.employees?.read ||
+      req.auth!.isPlatformAdmin ||
+      req.auth!.roleSlug === "org_owner"
+    ) {
       for (const e of empList) {
         if (
           e.fullName.toLowerCase().includes(q) ||

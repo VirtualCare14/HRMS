@@ -57,7 +57,8 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
     mode !== "ENROLL" &&
     (hasPermission("attendance", "create") ||
       hasPermission("employees", "update") ||
-      user?.roleSlug === "super_admin");
+      Boolean(user?.isPlatformAdmin) ||
+      user?.roleSlug === "org_owner");
 
   const [kioskEnabled, setKioskEnabled] = useState(
     Boolean(initialKiosk || (mode !== "ENROLL" && !user?.employeeId && canUseKiosk))

@@ -36,6 +36,9 @@ export const tenants = pgTable("tenants", {
   website: text("website"),
   email: text("email"),
   phone: text("phone"),
+  country: text("country"),
+  state: text("state"),
+  city: text("city"),
   address: text("address"),
   timezone: text("timezone").notNull().default("America/Los_Angeles"),
   workingDays: jsonb("working_days").$type<string[]>().notNull().default(["Mon", "Tue", "Wed", "Thu", "Fri"]),
@@ -103,6 +106,7 @@ export const users = pgTable(
     fullName: text("full_name").notNull(),
     avatarUrl: text("avatar_url"),
     isActive: boolean("is_active").notNull().default(true),
+    mustChangePassword: boolean("must_change_password").notNull().default(false),
     isDemo: boolean("is_demo").notNull().default(false),
     lastLoginAt: timestamp("last_login_at"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -554,5 +558,26 @@ export const attendanceCameras = pgTable(
   },
   (table) => [
     index("attendance_cameras_tenant_active_idx").on(table.tenantId, table.isActive),
+  ]
+);
+
+// Platform-level operator identities (Orange Virtual Global Solutions).
+// Strictly separate from customer tenant roles.
+export const platformAdmins = pgTable(
+  "platform_admins",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id").references(() => users.id).notNull().unique(),
+    role: text("role")
+      .$type<"platform_super_admin" | "platform_support">()
+      .notNull()
+      .default("platform_super_admin"),
+    isActive: boolean("is_active").notNull().default(true),
+    grantedBy: integer("granted_by").references(() => users.id),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    revokedAt: timestamp("revoked_at"),
+  },
+  (table) => [
+    index("platform_admins_user_active_idx").on(table.userId, table.isActive),
   ]
 );

@@ -26,6 +26,9 @@ export interface AuthUserContext {
   roleId: number;
   roleName: string;
   roleSlug: string;
+  isPlatformAdmin?: boolean;
+  platformRole?: string | null;
+  mustChangePassword?: boolean;
   permissions: Record<string, ModulePermission>;
   employeeId: number | null;
 }
@@ -66,6 +69,7 @@ interface AuthContextValue {
     password: string;
   }) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logout: () => Promise<void>;
   markNotificationRead: (id: number) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
@@ -191,41 +195,136 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [activeTenantOverride, loadSessionContext, refreshNotifications]);
 
-  // Socket.IO live notification subscription
+  // Socket.IO live notification subscription (authenticated with verified token)
+  const socketUserId = user?.userId ?? null;
+  const socketTenantId = user?.tenantId ?? null;
+  const socketMustChangePwd = Boolean(user?.mustChangePassword);
+  const socketIsPlatformAdmin = Boolean(user?.isPlatformAdmin);
+
   useEffect(() => {
-    if (!user) {
+    if (!socketUserId || !socketTenantId || (socketMustChangePwd && !socketIsPlatformAdmin)) {
       if (socketRef.current) {
+        socketRef.current.removeAllListeners();
         socketRef.current.disconnect();
         socketRef.current = null;
       }
       return;
     }
 
-    const socket = io({ path: "/socket.io" });
-    socketRef.current = socket;
-    socket.on("connect", () => {
-      socket.emit("join", { tenantId: user.tenantId, userId: user.userId });
-    });
-    socket.on("notification:new", (item: NotificationItem) => {
-      setNotifications((prev) => {
-        if (prev.some((n) => n.id === item.id)) return prev;
-        return [item, ...prev];
-      });
-      setUnreadCount((c) => c + 1);
-      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
-        try {
-          new Notification(item.title, { body: item.message });
-        } catch {
-          // ignore browser notification block
-        }
+    let cancelled = false;
+    let activeSocket: Socket | null = null;
+    let refreshAttempted = false;
+
+    getValidToken().then((initialToken) => {
+      if (cancelled || !initialToken) return;
+
+      if (socketRef.current) {
+        socketRef.current.removeAllListeners();
+        socketRef.current.disconnect();
+        socketRef.current = null;
       }
+
+      const socket = io({
+        path: "/socket.io",
+        reconnectionAttempts: 5,
+        auth: async (cb) => {
+          const freshToken = await getValidToken();
+          cb({
+            token: freshToken || "",
+            ...(activeTenantOverride ? { tenantId: activeTenantOverride } : {}),
+          });
+        },
+      });
+      activeSocket = socket;
+      socketRef.current = socket;
+
+      socket.on("connect", () => {
+        refreshAttempted = false;
+      });
+
+      socket.on("connect_error", async (err) => {
+        if (cancelled) return;
+        const msg = err?.message || "Connection error";
+        console.warn("Socket.IO connection error:", msg);
+
+        const lower = msg.toLowerCase();
+        const isPermanent =
+          lower.includes("forbidden") ||
+          lower.includes("deactivated") ||
+          lower.includes("password change required");
+
+        if (isPermanent) {
+          socket.disconnect();
+          return;
+        }
+
+        const isAuthFailure =
+          lower.includes("unauthorized") ||
+          lower.includes("expired") ||
+          lower.includes("revoked");
+
+        if (isAuthFailure) {
+          if (
+            !refreshAttempted &&
+            authModeRef.current === "jwt" &&
+            refreshTokenRef.current
+          ) {
+            refreshAttempted = true;
+            try {
+              const refreshRes = await fetch("/api/auth/refresh", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ refreshToken: refreshTokenRef.current }),
+              });
+              if (refreshRes.ok) {
+                const data = (await refreshRes.json()) as { accessToken: string };
+                tokenRef.current = data.accessToken;
+                return;
+              }
+            } catch {
+              // fall through to disconnect
+            }
+          }
+          socket.disconnect();
+        }
+      });
+
+      socket.on("notification:new", (item: NotificationItem) => {
+        setNotifications((prev) => {
+          if (prev.some((n) => n.id === item.id)) return prev;
+          return [item, ...prev];
+        });
+        setUnreadCount((c) => c + 1);
+        if (
+          typeof window !== "undefined" &&
+          "Notification" in window &&
+          Notification.permission === "granted"
+        ) {
+          try {
+            new Notification(item.title, { body: item.message });
+          } catch {
+            // ignore browser notification block
+          }
+        }
+      });
     });
 
     return () => {
-      socket.disconnect();
+      cancelled = true;
+      if (activeSocket) {
+        activeSocket.removeAllListeners();
+        activeSocket.disconnect();
+      }
       socketRef.current = null;
     };
-  }, [user]);
+  }, [
+    socketUserId,
+    socketTenantId,
+    socketMustChangePwd,
+    socketIsPlatformAdmin,
+    activeTenantOverride,
+    getValidToken,
+  ]);
 
   const loginWithCredentials = async (params: {
     loginMethod: "workspace_code" | "subdomain";
@@ -266,6 +365,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await refreshNotifications();
   };
 
+  const changePassword = async (currentPassword: string, newPassword: string) => {
+    const res = await apiFetch<{
+      ok: boolean;
+      accessToken: string;
+      refreshToken: string;
+      mustChangePassword: boolean;
+    }>("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    tokenRef.current = res.accessToken;
+    refreshTokenRef.current = res.refreshToken;
+    await loadSessionContext();
+    await refreshNotifications();
+  };
+
   const logout = async () => {
     try {
       if (authModeRef.current === "jwt" && tokenRef.current) {
@@ -300,7 +415,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const hasPermission = useCallback(
     (module: string, action: keyof ModulePermission = "read") => {
       if (!user) return false;
-      if (user.roleSlug === "super_admin") return true;
+      if (user.isPlatformAdmin || user.roleSlug === "org_owner") return true;
       return Boolean(user.permissions?.[module]?.[action]);
     },
     [user]
@@ -320,6 +435,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         apiFetch,
         loginWithCredentials,
         loginWithGoogle,
+        changePassword,
         logout,
         markNotificationRead,
         markAllNotificationsRead,

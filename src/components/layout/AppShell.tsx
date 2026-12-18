@@ -28,6 +28,7 @@ import { Avatar } from "../ui/Primitives.tsx";
 
 export type NavKey =
   | "overview"
+  | "platform_orgs"
   | "employees"
   | "organization"
   | "attendance"
@@ -43,6 +44,7 @@ interface NavItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   module: string;
+  platformOnly?: boolean;
 }
 
 interface NavGroup {
@@ -52,6 +54,11 @@ interface NavGroup {
 
 const NAV_ACCENTS: Record<NavKey, { pill: string; icon: string; badge: string }> = {
   overview: {
+    pill: "bg-orange-500/20 border-orange-400/35 text-white",
+    icon: "text-orange-400",
+    badge: "text-orange-700 bg-orange-50 border-orange-200/80",
+  },
+  platform_orgs: {
     pill: "bg-orange-500/20 border-orange-400/35 text-white",
     icon: "text-orange-400",
     badge: "text-orange-700 bg-orange-50 border-orange-200/80",
@@ -112,6 +119,13 @@ const NAV_GROUPS: NavGroup[] = [
         label: "Overview",
         icon: LayoutDashboard,
         module: "overview",
+      },
+      {
+        key: "platform_orgs",
+        label: "Organisations",
+        icon: Building2,
+        module: "overview",
+        platformOnly: true,
       },
     ],
   },
@@ -362,7 +376,9 @@ export const AppShell: React.FC<{
       {/* Organized Menu Groups */}
       <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-5">
         {NAV_GROUPS.map((group) => {
-          const permittedItems = group.items.filter((item) => hasPermission(item.module, "read"));
+          const permittedItems = group.items.filter((item) =>
+            item.platformOnly ? Boolean(user?.isPlatformAdmin) : hasPermission(item.module, "read")
+          );
           if (permittedItems.length === 0) return null;
           return (
             <div key={group.label}>
@@ -551,8 +567,8 @@ export const AppShell: React.FC<{
               )}
             </div>
 
-            {/* Super Admin Workspace Switcher */}
-            {user?.roleSlug === "super_admin" && availableTenants.length > 0 && (
+            {/* Platform Super Admin Workspace Switcher */}
+            {user?.isPlatformAdmin && availableTenants.length > 0 && (
               <div className="relative">
                 <select
                   value={activeTenantOverride ?? user.tenantId}

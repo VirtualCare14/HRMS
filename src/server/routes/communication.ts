@@ -103,7 +103,10 @@ router.get("/announcements", async (req: AuthRequest, res) => {
     const userMap = Object.fromEntries(userList.map((u) => [u.id, u.fullName]));
 
     const canManage =
-      req.auth!.roleSlug === "super_admin" || Boolean(req.auth!.permissions?.announcements?.create);
+      req.auth!.isPlatformAdmin ||
+      req.auth!.roleSlug === "org_owner" ||
+      req.auth!.roleSlug === "super_admin" ||
+      Boolean(req.auth!.permissions?.announcements?.create);
 
     const today = new Date().toISOString().slice(0, 10);
     const visible = canManage

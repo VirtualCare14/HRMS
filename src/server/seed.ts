@@ -37,7 +37,8 @@ function formatDateOffset(offsetDays: number): string {
 }
 
 export async function ensureSeeded(): Promise<void> {
-  if (process.env.NODE_ENV === "production" && process.env.ENABLE_DEMO_SEED !== "true") {
+  // Demo seeding is strictly development-only and opt-in; never runs in production
+  if (process.env.NODE_ENV === "production" || process.env.ENABLE_DEMO_SEED !== "true") {
     seededChecked = true;
     return;
   }

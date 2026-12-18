@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUpDown,
   Briefcase,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   FileText,
   Filter,
+  KeyRound,
   Mail,
   MapPin,
   Phone,
@@ -16,6 +20,7 @@ import {
   Search,
   Upload,
   UserX,
+  X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
 import { EmployeePhotoPicker } from "../components/employees/EmployeePhotoPicker.tsx";
@@ -72,7 +77,7 @@ export const EmployeesPage: React.FC<{
   initialIntent?: string | null;
   onConsumeIntent?: () => void;
 }> = ({ selectedEmployeeId, onSelectEmployee, onNotify, initialIntent, onConsumeIntent }) => {
-  const { apiFetch, hasPermission } = useAuth();
+  const { user: authUser, apiFetch, hasPermission } = useAuth();
   const [employees, setEmployees] = useState<EmployeeRow[]>([]);
   const [meta, setMeta] = useState<any>({
     departments: [],
@@ -113,6 +118,32 @@ export const EmployeesPage: React.FC<{
     employmentType: "full_time",
     employmentStatus: "active",
   });
+  const [createLogin, setCreateLogin] = useState(false);
+  const [createRoleId, setCreateRoleId] = useState("");
+  const [creatingEmployee, setCreatingEmployee] = useState(false);
+  const [availableRoles, setAvailableRoles] = useState<Array<{ id: number; name: string; slug: string }>>([]);
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [oneTimeCredentials, setOneTimeCredentials] = useState<{
+    fullName: string;
+    email: string;
+    temporaryPassword: string;
+  } | null>(null);
+  const [copiedField, setCopiedField] = useState<"email" | "password" | "both" | null>(null);
+
+  const [inlineMaster, setInlineMaster] = useState<null | "branch" | "department" | "designation">(null);
+  const [inlineMasterSaving, setInlineMasterSaving] = useState(false);
+  const [inlineMasterError, setInlineMasterError] = useState<string | null>(null);
+  const [newBranch, setNewBranch] = useState({ name: "", code: "", city: "", country: "India" });
+  const [newDepartment, setNewDepartment] = useState({ name: "", code: "" });
+  const [newDesignation, setNewDesignation] = useState({ title: "", level: "L3" });
+
+  const canProvisionAccess = hasPermission("employees", "create");
+  const canCreateOrgMaster = hasPermission("organization", "create");
+
+  const defaultEmployeeRoleId = React.useMemo(() => {
+    const empRole = availableRoles.find((r) => r.slug === "employee");
+    return empRole ? String(empRole.id) : "";
+  }, [availableRoles]);
 
   const resetCreateForm = () => {
     setForm({
@@ -132,6 +163,14 @@ export const EmployeesPage: React.FC<{
       employmentType: "full_time",
       employmentStatus: "active",
     });
+    setFormErrors({});
+    setCreateLogin(false);
+    setCreateRoleId(defaultEmployeeRoleId);
+    setInlineMaster(null);
+    setInlineMasterError(null);
+    setNewBranch({ name: "", code: "", city: "", country: "India" });
+    setNewDepartment({ name: "", code: "" });
+    setNewDesignation({ title: "", level: "L3" });
   };
 
   const [detail, setDetail] = useState<any>(null);
@@ -190,6 +229,39 @@ export const EmployeesPage: React.FC<{
   }, [loadDirectory, selectedEmployeeId]);
 
   useEffect(() => {
+    if (!canProvisionAccess || !hasPermission("roles", "read")) return;
+    let active = true;
+    apiFetch<{ roles: Array<{ id: number; name: string; slug: string }> }>("/api/access/roles")
+      .then((res) => {
+        if (!active) return;
+        const canAssignPrivileged =
+          Boolean(authUser?.isPlatformAdmin) || authUser?.roleSlug === "org_owner";
+        const privSlugs = new Set([
+          "platform_super_admin",
+          "org_owner",
+          "super_admin",
+          "org_admin",
+          "hr_admin",
+          "hr_executive",
+        ]);
+        const filtered = (res.roles || []).filter(
+          (r) => r.slug !== "platform_super_admin" && (!privSlugs.has(r.slug) || canAssignPrivileged)
+        );
+        setAvailableRoles(filtered);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [apiFetch, authUser?.isPlatformAdmin, authUser?.roleSlug, canProvisionAccess, hasPermission]);
+
+  useEffect(() => {
+    if (defaultEmployeeRoleId) {
+      setCreateRoleId((prev) => prev || defaultEmployeeRoleId);
+    }
+  }, [defaultEmployeeRoleId]);
+
+  useEffect(() => {
     if (initialIntent === "create-employee" && hasPermission("employees", "create")) {
       onSelectEmployee(null);
       resetCreateForm();
@@ -236,26 +308,156 @@ export const EmployeesPage: React.FC<{
     }
   }, [loadDetail, selectedEmployeeId]);
 
+  const validateCreateForm = (): boolean => {
+    const errors: Record<string, string> = {};
+    if (form.employeeCode.trim().length < 2) {
+      errors.employeeCode = "Employee code must be at least 2 characters.";
+    }
+    if (form.fullName.trim().length < 2) {
+      errors.fullName = "Full name must be at least 2 characters.";
+    }
+    const cleanEmail = form.email.trim();
+    if (!cleanEmail) {
+      errors.email = "Work email is required.";
+    } else if (cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      errors.email = "Please enter a valid work email address (max 254 characters).";
+    }
+    const cleanPhone = form.phone.trim();
+    if (cleanPhone && !/^[+0-9()\-\s]{7,20}$/.test(cleanPhone)) {
+      errors.phone = "Enter a valid phone number (7–20 digits/characters).";
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(form.dateOfJoining)) {
+      errors.dateOfJoining = "Please select a valid joining date.";
+    }
+    setFormErrors(errors);
+    return Object.keys(errors).length === 0;
+  };
+
+  const handleCreateInlineMaster = async (type: "branch" | "department" | "designation") => {
+    if (inlineMasterSaving) return;
+    setInlineMasterError(null);
+    setInlineMasterSaving(true);
+    try {
+      if (type === "branch") {
+        const name = newBranch.name.trim();
+        if (name.length < 2) {
+          setInlineMasterError("Branch name must be at least 2 characters.");
+          return;
+        }
+        const autoCode = (
+          newBranch.code.trim() ||
+          name.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) ||
+          "BR"
+        ).toUpperCase();
+        const city = newBranch.city.trim() || "HQ";
+        const country = newBranch.country.trim() || "India";
+        const res = await apiFetch<{ branch: any }>("/api/organization/branches", {
+          method: "POST",
+          body: JSON.stringify({ name, code: autoCode, city, country }),
+        });
+        setMeta((prev: any) => ({ ...prev, branches: [...(prev.branches || []), res.branch] }));
+        setForm((prev) => ({ ...prev, branchId: String(res.branch.id) }));
+        setNewBranch({ name: "", code: "", city: "", country: "India" });
+        setInlineMaster(null);
+        onNotify(`Branch "${res.branch.name}" added and selected`);
+      } else if (type === "department") {
+        const name = newDepartment.name.trim();
+        if (name.length < 2) {
+          setInlineMasterError("Department name must be at least 2 characters.");
+          return;
+        }
+        const autoCode = (
+          newDepartment.code.trim() ||
+          name.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) ||
+          "DEPT"
+        ).toUpperCase();
+        const res = await apiFetch<{ department: any }>("/api/organization/departments", {
+          method: "POST",
+          body: JSON.stringify({ name, code: autoCode }),
+        });
+        setMeta((prev: any) => ({ ...prev, departments: [...(prev.departments || []), res.department] }));
+        setForm((prev) => ({ ...prev, departmentId: String(res.department.id) }));
+        setNewDepartment({ name: "", code: "" });
+        setInlineMaster(null);
+        onNotify(`Department "${res.department.name}" added and selected`);
+      } else {
+        const title = newDesignation.title.trim();
+        if (title.length < 2) {
+          setInlineMasterError("Designation title must be at least 2 characters.");
+          return;
+        }
+        const res = await apiFetch<{ designation: any }>("/api/organization/designations", {
+          method: "POST",
+          body: JSON.stringify({ title, level: newDesignation.level.trim() || "L3" }),
+        });
+        setMeta((prev: any) => ({ ...prev, designations: [...(prev.designations || []), res.designation] }));
+        setForm((prev) => ({ ...prev, designationId: String(res.designation.id) }));
+        setNewDesignation({ title: "", level: "L3" });
+        setInlineMaster(null);
+        onNotify(`Designation "${res.designation.title}" added and selected`);
+      }
+    } catch (err: any) {
+      setInlineMasterError(err.message || `Failed to create ${type}`);
+    } finally {
+      setInlineMasterSaving(false);
+    }
+  };
+
+  const handleCopyCredential = async (field: "email" | "password" | "both", text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
+    } catch {
+      onNotify("Failed to copy to clipboard", "err");
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingEmployee) return;
+    if (!validateCreateForm()) return;
+
+    setCreatingEmployee(true);
     try {
-      await apiFetch("/api/employees", {
+      const data = await apiFetch<any>("/api/employees", {
         method: "POST",
         body: JSON.stringify({
           ...form,
+          employeeCode: form.employeeCode.trim().toUpperCase(),
+          fullName: form.fullName.trim(),
+          email: form.email.trim().toLowerCase(),
+          phone: form.phone.trim(),
           avatarUrl: form.avatarUrl.trim() || null,
           branchId: form.branchId ? Number(form.branchId) : null,
           departmentId: form.departmentId ? Number(form.departmentId) : null,
           designationId: form.designationId ? Number(form.designationId) : null,
           reportingManagerId: form.reportingManagerId ? Number(form.reportingManagerId) : null,
+          ...(createLogin
+            ? {
+                createLogin: true,
+                ...(createRoleId ? { roleId: Number(createRoleId) } : {}),
+              }
+            : {}),
         }),
       });
-      onNotify("Employee added and leave balances initialized");
+      if (data.temporaryPassword) {
+        setOneTimeCredentials({
+          fullName: data.employee?.fullName || form.fullName.trim(),
+          email: data.user?.email || form.email.trim().toLowerCase(),
+          temporaryPassword: data.temporaryPassword,
+        });
+        onNotify("Employee added and login account provisioned");
+      } else {
+        onNotify("Employee added and leave balances initialized");
+      }
       setCreateOpen(false);
       resetCreateForm();
       loadDirectory();
     } catch (err: any) {
       onNotify(err.message || "Failed to create employee", "err");
+    } finally {
+      setCreatingEmployee(false);
     }
   };
 
@@ -551,8 +753,8 @@ export const EmployeesPage: React.FC<{
                 {emp.confirmationDate
                   ? `Confirmed ${emp.confirmationDate}`
                   : emp.probationEndDate
-                  ? `Ends ${emp.probationEndDate}`
-                  : "Standard"}
+                    ? `Ends ${emp.probationEndDate}`
+                    : "Standard"}
               </p>
             </div>
           </div>
@@ -1051,11 +1253,10 @@ export const EmployeesPage: React.FC<{
             <button
               type="button"
               onClick={() => setShowFilters((s) => !s)}
-              className={`px-3 py-1.5 text-xs font-medium border rounded-lg inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                showFilters
-                  ? "border-primary text-white bg-primary"
-                  : "border-border-subtle text-ink hover:bg-surface-subtle"
-              }`}
+              className={`px-3 py-1.5 text-xs font-medium border rounded-lg inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${showFilters
+                ? "border-primary text-white bg-primary"
+                : "border-border-subtle text-ink hover:bg-surface-subtle"
+                }`}
             >
               <Filter className="w-3.5 h-3.5" />
               Filters
@@ -1146,34 +1347,34 @@ export const EmployeesPage: React.FC<{
             statusControl={
               hasPermission("employees", "update")
                 ? {
-                    placeholder: "Update Status...",
-                    options: [
-                      { value: "active", label: "Mark Active" },
-                      { value: "probation", label: "Mark Probation" },
-                      { value: "on_leave", label: "Mark On Leave" },
-                      { value: "inactive", label: "Mark Inactive" },
-                    ],
-                    onChange: (val) =>
-                      handleBulkStatus(val as "active" | "probation" | "on_leave" | "inactive"),
-                  }
+                  placeholder: "Update Status...",
+                  options: [
+                    { value: "active", label: "Mark Active" },
+                    { value: "probation", label: "Mark Probation" },
+                    { value: "on_leave", label: "Mark On Leave" },
+                    { value: "inactive", label: "Mark Inactive" },
+                  ],
+                  onChange: (val) =>
+                    handleBulkStatus(val as "active" | "probation" | "on_leave" | "inactive"),
+                }
                 : undefined
             }
             actions={[
               ...(hasPermission("employees", "update")
                 ? [
-                    {
-                      label: "Activate",
-                      icon: CheckCircle2,
-                      tone: "emerald" as const,
-                      onClick: () => handleBulkStatus("active"),
-                    },
-                    {
-                      label: "Deactivate",
-                      icon: UserX,
-                      tone: "rose" as const,
-                      onClick: () => handleBulkStatus("inactive"),
-                    },
-                  ]
+                  {
+                    label: "Activate",
+                    icon: CheckCircle2,
+                    tone: "emerald" as const,
+                    onClick: () => handleBulkStatus("active"),
+                  },
+                  {
+                    label: "Deactivate",
+                    icon: UserX,
+                    tone: "rose" as const,
+                    onClick: () => handleBulkStatus("inactive"),
+                  },
+                ]
                 : []),
               {
                 label: "Export CSV",
@@ -1309,113 +1510,328 @@ export const EmployeesPage: React.FC<{
       {/* Add Employee Drawer */}
       <Drawer
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          if (!creatingEmployee) setCreateOpen(false);
+        }}
         title="Add New Employee"
-        subtitle="Creates employee profile and provisions annual leave balances"
+        subtitle="Creates employee profile, leave balances, and optional workspace login"
       >
-        <form onSubmit={handleCreate} className="space-y-4">
-          <EmployeePhotoPicker
-            name={form.fullName}
-            value={form.avatarUrl}
-            onChange={(avatarUrl) => setForm({ ...form, avatarUrl })}
-            onError={(msg) => onNotify(msg, "err")}
-          />
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Employee Code</label>
-              <input
-                type="text"
-                required
-                value={form.employeeCode}
-                onChange={(e) => setForm({ ...form, employeeCode: e.target.value.toUpperCase() })}
-                placeholder="STR-1015"
-                className={`${inputClass} font-mono`}
-              />
+        <form onSubmit={handleCreate} noValidate className="space-y-5">
+          {/* Section 1: Basic Information */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between border-b border-stone-200 pb-1.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-orange-700">
+                Basic Information
+              </h3>
+              <span className="text-[11px] text-ink-muted">* Required</span>
             </div>
+
+            <EmployeePhotoPicker
+              name={form.fullName}
+              value={form.avatarUrl}
+              onChange={(avatarUrl) => setForm({ ...form, avatarUrl })}
+              onError={(msg) => onNotify(msg, "err")}
+            />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Employee Code <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.employeeCode}
+                  onChange={(e) => {
+                    setForm({ ...form, employeeCode: e.target.value.toUpperCase() });
+                    if (formErrors.employeeCode) setFormErrors({ ...formErrors, employeeCode: "" });
+                  }}
+                  placeholder="STR-1015"
+                  className={`${inputClass} font-mono`}
+                />
+                {formErrors.employeeCode && (
+                  <p className="mt-1 text-[11px] text-rose-600">{formErrors.employeeCode}</p>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Full Name <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.fullName}
+                  onChange={(e) => {
+                    setForm({ ...form, fullName: e.target.value });
+                    if (formErrors.fullName) setFormErrors({ ...formErrors, fullName: "" });
+                  }}
+                  placeholder="Priya Nair"
+                  className={inputClass}
+                />
+                {formErrors.fullName && (
+                  <p className="mt-1 text-[11px] text-rose-600">{formErrors.fullName}</p>
+                )}
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Date of Joining
+                Work Email <span className="text-rose-500">*</span>
               </label>
               <input
-                type="date"
+                type="email"
                 required
-                value={form.dateOfJoining}
-                onChange={(e) => setForm({ ...form, dateOfJoining: e.target.value })}
-                className={inputClass}
+                maxLength={254}
+                value={form.email}
+                onChange={(e) => {
+                  setForm({ ...form, email: e.target.value });
+                  if (formErrors.email) setFormErrors({ ...formErrors, email: "" });
+                }}
+                placeholder="priya@orangevirtualconnect.com"
+                className={`${inputClass} w-full`}
               />
+              {formErrors.email && (
+                <p className="mt-1 text-[11px] text-rose-600">{formErrors.email}</p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Phone <span className="text-[11px] font-normal text-ink-muted">(Optional)</span>
+              </label>
+              <input
+                type="text"
+                value={form.phone}
+                onChange={(e) => {
+                  setForm({ ...form, phone: e.target.value });
+                  if (formErrors.phone) setFormErrors({ ...formErrors, phone: "" });
+                }}
+                placeholder="+91 98765 43210"
+                className={`${inputClass} w-full`}
+              />
+              {formErrors.phone && (
+                <p className="mt-1 text-[11px] text-rose-600">{formErrors.phone}</p>
+              )}
             </div>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
-            <input
-              type="text"
-              required
-              value={form.fullName}
-              onChange={(e) => setForm({ ...form, fullName: e.target.value })}
-              placeholder="Priya Nair"
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Work Email</label>
-            <input
-              type="email"
-              required
-              maxLength={254}
-              value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
-              placeholder="priya@strata.demo"
-              className={`${inputClass} w-full`}
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
-            <input
-              type="text"
-              value={form.phone}
-              onChange={(e) => setForm({ ...form, phone: e.target.value })}
-              placeholder="+1 415 555 0190"
-              className={`${inputClass} w-full`}
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Branch</label>
-              <select
-                value={form.branchId}
-                onChange={(e) => setForm({ ...form, branchId: e.target.value })}
-                className={inputClass}
-              >
-                <option value="">Select branch</option>
-                {meta.branches.map((b: any) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+
+          {/* Section 2: Employment Details */}
+          <div className="space-y-3">
+            <div className="border-b border-stone-200 pb-1.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-orange-700">
+                Employment Details
+              </h3>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Department</label>
-              <select
-                value={form.departmentId}
-                onChange={(e) => setForm({ ...form, departmentId: e.target.value })}
-                className={inputClass}
-              >
-                <option value="">Select department</option>
-                {meta.departments.map((d: any) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Date of Joining <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={form.dateOfJoining}
+                  onChange={(e) => {
+                    setForm({ ...form, dateOfJoining: e.target.value });
+                    if (formErrors.dateOfJoining) setFormErrors({ ...formErrors, dateOfJoining: "" });
+                  }}
+                  className={inputClass}
+                />
+                {formErrors.dateOfJoining && (
+                  <p className="mt-1 text-[11px] text-rose-600">{formErrors.dateOfJoining}</p>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Reporting Manager <span className="text-[11px] font-normal text-ink-muted">(Optional)</span>
+                </label>
+                <select
+                  value={form.reportingManagerId}
+                  onChange={(e) => setForm({ ...form, reportingManagerId: e.target.value })}
+                  className={inputClass}
+                >
+                  <option value="">None</option>
+                  {meta.managers.map((m: any) => (
+                    <option key={m.id} value={m.id}>
+                      {m.fullName}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Branch <span className="text-[11px] font-normal text-ink-muted">(Optional)</span>
+                </label>
+                <select
+                  value={form.branchId}
+                  onChange={(e) => {
+                    if (e.target.value === "__add_new__") {
+                      setInlineMaster("branch");
+                      setInlineMasterError(null);
+                      return;
+                    }
+                    setForm({ ...form, branchId: e.target.value });
+                  }}
+                  className={inputClass}
+                >
+                  <option value="">Select branch</option>
+                  {meta.branches.map((b: any) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                  {canCreateOrgMaster && <option value="__add_new__">+ Add New Branch</option>}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Department <span className="text-[11px] font-normal text-ink-muted">(Optional)</span>
+                </label>
+                <select
+                  value={form.departmentId}
+                  onChange={(e) => {
+                    if (e.target.value === "__add_new__") {
+                      setInlineMaster("department");
+                      setInlineMasterError(null);
+                      return;
+                    }
+                    setForm({ ...form, departmentId: e.target.value });
+                  }}
+                  className={inputClass}
+                >
+                  <option value="">Select department</option>
+                  {meta.departments.map((d: any) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                  {canCreateOrgMaster && <option value="__add_new__">+ Add New Department</option>}
+                </select>
+              </div>
+            </div>
+
+            {inlineMaster === "branch" && (
+              <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-orange-900">New Branch</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineMaster(null);
+                      setInlineMasterError(null);
+                    }}
+                    className="text-xs text-slate-500 hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Branch name *"
+                    value={newBranch.name}
+                    onChange={(e) => setNewBranch({ ...newBranch, name: e.target.value })}
+                    className={inputClass}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Code (auto if blank)"
+                    value={newBranch.code}
+                    onChange={(e) => setNewBranch({ ...newBranch, code: e.target.value.toUpperCase() })}
+                    className={`${inputClass} font-mono`}
+                  />
+                  <input
+                    type="text"
+                    placeholder="City (default: HQ)"
+                    value={newBranch.city}
+                    onChange={(e) => setNewBranch({ ...newBranch, city: e.target.value })}
+                    className={inputClass}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Country (default: India)"
+                    value={newBranch.country}
+                    onChange={(e) => setNewBranch({ ...newBranch, country: e.target.value })}
+                    className={inputClass}
+                  />
+                </div>
+                {inlineMasterError && <p className="text-[11px] text-rose-600">{inlineMasterError}</p>}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={inlineMasterSaving}
+                    onClick={() => handleCreateInlineMaster("branch")}
+                    className={primaryBtnClass}
+                  >
+                    {inlineMasterSaving ? "Saving..." : "Save Branch"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inlineMaster === "department" && (
+              <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-orange-900">New Department</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineMaster(null);
+                      setInlineMasterError(null);
+                    }}
+                    className="text-xs text-slate-500 hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Department name *"
+                    value={newDepartment.name}
+                    onChange={(e) => setNewDepartment({ ...newDepartment, name: e.target.value })}
+                    className={inputClass}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Code (auto if blank)"
+                    value={newDepartment.code}
+                    onChange={(e) => setNewDepartment({ ...newDepartment, code: e.target.value.toUpperCase() })}
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                {inlineMasterError && <p className="text-[11px] text-rose-600">{inlineMasterError}</p>}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={inlineMasterSaving}
+                    onClick={() => handleCreateInlineMaster("department")}
+                    className={primaryBtnClass}
+                  >
+                    {inlineMasterSaving ? "Saving..." : "Save Department"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Designation</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Designation <span className="text-[11px] font-normal text-ink-muted">(Optional)</span>
+              </label>
               <select
                 value={form.designationId}
-                onChange={(e) => setForm({ ...form, designationId: e.target.value })}
+                onChange={(e) => {
+                  if (e.target.value === "__add_new__") {
+                    setInlineMaster("designation");
+                    setInlineMasterError(null);
+                    return;
+                  }
+                  setForm({ ...form, designationId: e.target.value });
+                }}
                 className={inputClass}
               >
                 <option value="">Select designation</option>
@@ -1424,60 +1840,146 @@ export const EmployeesPage: React.FC<{
                     {d.title}
                   </option>
                 ))}
+                {canCreateOrgMaster && <option value="__add_new__">+ Add New Designation</option>}
               </select>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Reporting Manager
-              </label>
-              <select
-                value={form.reportingManagerId}
-                onChange={(e) => setForm({ ...form, reportingManagerId: e.target.value })}
-                className={inputClass}
-              >
-                <option value="">None</option>
-                {meta.managers.map((m: any) => (
-                  <option key={m.id} value={m.id}>
-                    {m.fullName}
-                  </option>
-                ))}
-              </select>
+
+            {inlineMaster === "designation" && (
+              <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-orange-900">New Designation</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineMaster(null);
+                      setInlineMasterError(null);
+                    }}
+                    className="text-xs text-slate-500 hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Designation title *"
+                    value={newDesignation.title}
+                    onChange={(e) => setNewDesignation({ ...newDesignation, title: e.target.value })}
+                    className={inputClass}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Level (default: L3)"
+                    value={newDesignation.level}
+                    onChange={(e) => setNewDesignation({ ...newDesignation, level: e.target.value.toUpperCase() })}
+                    className={inputClass}
+                  />
+                </div>
+                {inlineMasterError && <p className="text-[11px] text-rose-600">{inlineMasterError}</p>}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={inlineMasterSaving}
+                    onClick={() => handleCreateInlineMaster("designation")}
+                    className={primaryBtnClass}
+                  >
+                    {inlineMasterSaving ? "Saving..." : "Save Designation"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Employment Type
+                </label>
+                <select
+                  value={form.employmentType}
+                  onChange={(e) => setForm({ ...form, employmentType: e.target.value })}
+                  className={inputClass}
+                >
+                  <option value="full_time">Full Time</option>
+                  <option value="part_time">Part Time</option>
+                  <option value="contract">Contract</option>
+                  <option value="intern">Intern</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Employment Status
+                </label>
+                <select
+                  value={form.employmentStatus}
+                  onChange={(e) => setForm({ ...form, employmentStatus: e.target.value })}
+                  className={inputClass}
+                >
+                  <option value="active">Active</option>
+                  <option value="probation">Probation</option>
+                  <option value="notice_period">Notice Period</option>
+                  <option value="inactive">Inactive</option>
+                </select>
+              </div>
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Employment Type
-              </label>
-              <select
-                value={form.employmentType}
-                onChange={(e) => setForm({ ...form, employmentType: e.target.value })}
-                className={inputClass}
-              >
-                <option value="full_time">Full Time</option>
-                <option value="part_time">Part Time</option>
-                <option value="contract">Contract</option>
-                <option value="intern">Intern</option>
-              </select>
+
+          {/* Section 3: Login & Access */}
+          {canProvisionAccess && (
+            <div className="space-y-3">
+              <div className="border-b border-stone-200 pb-1.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-orange-700">
+                  Login &amp; Access
+                </h3>
+              </div>
+              <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-3.5 space-y-3">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={createLogin}
+                    onChange={(e) => setCreateLogin(e.target.checked)}
+                    className="w-4 h-4 rounded border-stone-300 text-orange-600 focus:ring-orange-500"
+                  />
+                  <div>
+                    <span className="text-xs font-semibold text-ink block">Create Login Account</span>
+                    <span className="text-[11px] text-ink-muted block">
+                      Generates a one-time temporary password; employee must change it on first login
+                    </span>
+                  </div>
+                </label>
+
+                {createLogin && availableRoles.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Account Role
+                    </label>
+                    <select
+                      value={createRoleId}
+                      onChange={(e) => setCreateRoleId(e.target.value)}
+                      className={inputClass}
+                    >
+                      {availableRoles.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-              <select
-                value={form.employmentStatus}
-                onChange={(e) => setForm({ ...form, employmentStatus: e.target.value })}
-                className={inputClass}
-              >
-                <option value="active">Active</option>
-                <option value="probation">Probation</option>
-              </select>
-            </div>
-          </div>
+          )}
+
           <div className="pt-2 flex justify-end gap-2">
-            <button type="button" onClick={() => setCreateOpen(false)} className={secondaryBtnClass}>
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              disabled={creatingEmployee}
+              className={secondaryBtnClass}
+            >
               Cancel
             </button>
-            <button type="submit" className={primaryBtnClass}>
-              Create Employee
+            <button type="submit" disabled={creatingEmployee} className={primaryBtnClass}>
+              {creatingEmployee ? "Creating..." : "Create Employee"}
             </button>
           </div>
         </form>
@@ -1507,6 +2009,123 @@ export const EmployeesPage: React.FC<{
           </div>
         </form>
       </Drawer>
+
+      {oneTimeCredentials && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="one-time-credentials-title"
+        >
+          <div className="bg-surface border border-border-subtle rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-orange-100 text-orange-700 flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="one-time-credentials-title" className="text-base font-bold text-ink">
+                    Employee Login Created
+                  </h3>
+                  <p className="text-xs text-ink-muted">{oneTimeCredentials.fullName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOneTimeCredentials(null);
+                  setCopiedField(null);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-ink hover:bg-stone-100 transition-colors"
+                aria-label="Close credentials modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Shown only once:</strong> This temporary password will not be shown again. Share
+                it securely with the employee; they will be forced to change it on first login.
+              </span>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-ink-muted">Login Email</div>
+                  <div className="font-mono text-ink font-semibold truncate">{oneTimeCredentials.email}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyCredential("email", oneTimeCredentials.email)}
+                  className="px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-ink font-medium inline-flex items-center gap-1 shrink-0"
+                >
+                  {copiedField === "email" ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-slate-500" /> Copy
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-ink-muted">Temporary Password</div>
+                  <div className="font-mono text-ink font-semibold select-all break-all">
+                    {oneTimeCredentials.temporaryPassword}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyCredential("password", oneTimeCredentials.temporaryPassword)}
+                  className="px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-ink font-medium inline-flex items-center gap-1 shrink-0"
+                >
+                  {copiedField === "password" ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-slate-500" /> Copy
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-1 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopyCredential(
+                    "both",
+                    `Email: ${oneTimeCredentials.email}\nTemporary Password: ${oneTimeCredentials.temporaryPassword}`
+                  )
+                }
+                className={secondaryBtnClass}
+              >
+                {copiedField === "both" ? "Copied Both" : "Copy Credentials"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOneTimeCredentials(null);
+                  setCopiedField(null);
+                }}
+                className={primaryBtnClass}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -11,8 +11,10 @@ import {
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  isTenantWideScope,
   requireAuth,
   requirePermission,
+  resolveAccessScope,
 } from "../middleware/auth.ts";
 import { createAndEmitNotification, recordAuditLog } from "../services/realtime.ts";
 
@@ -120,15 +122,22 @@ router.get("/", async (req: AuthRequest, res) => {
     const typeMap = Object.fromEntries(types.map((t) => [t.id, t]));
     const deptMap = Object.fromEntries(deptList.map((d) => [d.id, d.name]));
 
-    const canViewAll =
-      req.auth!.roleSlug === "super_admin" || Boolean(req.auth!.permissions?.leave?.read);
+    const scope = resolveAccessScope(req.auth!);
+    const canViewAll = isTenantWideScope(req.auth!);
+    const managerScoped = scope === "manager_mss";
+    const managerEmpId = req.auth!.employeeId;
 
     const visibleRequests = canViewAll
       ? requests
-      : requests.filter((r) => {
+      : managerEmpId
+      ? requests.filter((r) => {
           const emp = empMap[r.employeeId];
-          return r.employeeId === req.auth!.employeeId || emp?.reportingManagerId === req.auth!.employeeId;
-        });
+          return (
+            r.employeeId === managerEmpId ||
+            (managerScoped && emp?.reportingManagerId === managerEmpId)
+          );
+        })
+      : [];
 
     const enrichedRequests = visibleRequests.map((r) => {
       const emp = empMap[r.employeeId];
@@ -146,7 +155,15 @@ router.get("/", async (req: AuthRequest, res) => {
 
     const visibleBalances = canViewAll
       ? balances
-      : balances.filter((b) => b.employeeId === req.auth!.employeeId);
+      : managerEmpId
+      ? balances.filter((b) => {
+          const emp = empMap[b.employeeId];
+          return (
+            b.employeeId === managerEmpId ||
+            (managerScoped && emp?.reportingManagerId === managerEmpId)
+          );
+        })
+      : [];
 
     const enrichedBalances = visibleBalances.map((b) => ({
       ...b,
@@ -262,7 +279,10 @@ router.post("/requests", async (req: AuthRequest, res) => {
 
     const tid = req.auth!.tenantId;
     const canApplyForOthers =
-      req.auth!.roleSlug === "super_admin" || Boolean(req.auth!.permissions?.leave?.create);
+      req.auth!.isPlatformAdmin ||
+      req.auth!.roleSlug === "org_owner" ||
+      req.auth!.roleSlug === "super_admin" ||
+      Boolean(req.auth!.permissions?.leave?.create);
     const targetEmployeeId =
       canApplyForOthers && parsed.data.employeeId ? parsed.data.employeeId : req.auth!.employeeId;
     if (!targetEmployeeId) {
@@ -380,6 +400,26 @@ router.post("/requests/:id/review", requirePermission("leave", "approve"), async
     if (!existing) {
       return res.status(404).json({ error: "Leave request not found" });
     }
+
+    if (!isTenantWideScope(req.auth!)) {
+      if (resolveAccessScope(req.auth!) !== "manager_mss" || !req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: No employee profile is linked to your manager account.",
+        });
+      }
+      const [targetEmp] = await db
+        .select({ id: employees.id, reportingManagerId: employees.reportingManagerId })
+        .from(employees)
+        .where(and(eq(employees.id, existing.employeeId), eq(employees.tenantId, tid)))
+        .limit(1);
+
+      if (!targetEmp || targetEmp.reportingManagerId !== req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: You can only review leave requests for your direct reports.",
+        });
+      }
+    }
+
     if (existing.status !== "pending") {
       return res.status(400).json({ error: "Leave request has already been processed." });
     }
@@ -469,7 +509,13 @@ router.post("/requests/:id/cancel", async (req: AuthRequest, res) => {
     if (!existing) {
       return res.status(404).json({ error: "Leave request not found" });
     }
-    if (existing.employeeId !== req.auth!.employeeId && !req.auth!.permissions?.leave?.update && req.auth!.roleSlug !== "super_admin") {
+    if (
+      existing.employeeId !== req.auth!.employeeId &&
+      !req.auth!.permissions?.leave?.update &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner" &&
+      req.auth!.roleSlug !== "super_admin"
+    ) {
       return res.status(403).json({ error: "Forbidden" });
     }
     if (existing.status !== "pending") {

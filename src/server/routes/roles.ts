@@ -14,6 +14,8 @@ import {
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  canAssignRoleSlug,
+  PRIVILEGED_ASSIGNMENT_SLUGS,
   requireAuth,
   requirePermission,
 } from "../middleware/auth.ts";
@@ -22,6 +24,18 @@ import { recordAuditLog } from "../services/realtime.ts";
 
 const router = Router();
 router.use(requireAuth);
+
+const RESERVED_SYSTEM_SLUGS = new Set([
+  "platform_super_admin",
+  "super_admin",
+  "org_owner",
+  "org_admin",
+  "hr_admin",
+  "hr_executive",
+  "reporting_manager",
+  "department_manager",
+  "employee",
+]);
 
 // List roles for tenant
 router.get("/roles", requirePermission("roles", "read"), async (req: AuthRequest, res) => {
@@ -66,6 +80,12 @@ router.post("/roles", requirePermission("roles", "create"), async (req: AuthRequ
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "_");
 
+    if (!slug || RESERVED_SYSTEM_SLUGS.has(slug)) {
+      return res.status(400).json({
+        error: "Role name conflicts with a reserved system role. Please choose a distinct custom role name.",
+      });
+    }
+
     const [created] = await db
       .insert(roles)
       .values({
@@ -99,9 +119,28 @@ router.post("/roles", requirePermission("roles", "create"), async (req: AuthRequ
 router.put("/roles/:id", requirePermission("roles", "update"), async (req: AuthRequest, res) => {
   try {
     const roleId = Number(req.params.id);
+    if (!Number.isInteger(roleId) || roleId <= 0) {
+      return res.status(400).json({ error: "Invalid role ID." });
+    }
     const parsed = roleSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid role payload" });
+    }
+
+    const [existingRole] = await db
+      .select()
+      .from(roles)
+      .where(and(eq(roles.id, roleId), eq(roles.tenantId, req.auth!.tenantId)))
+      .limit(1);
+
+    if (!existingRole) {
+      return res.status(404).json({ error: "Role not found" });
+    }
+
+    if (existingRole.isSystem || RESERVED_SYSTEM_SLUGS.has(existingRole.slug)) {
+      return res.status(403).json({
+        error: "Forbidden: Built-in system roles cannot be modified.",
+      });
     }
 
     const [updated] = await db
@@ -111,7 +150,7 @@ router.put("/roles/:id", requirePermission("roles", "update"), async (req: AuthR
         description: parsed.data.description || "",
         permissions: parsed.data.permissions,
       })
-      .where(and(eq(roles.id, roleId), eq(roles.tenantId, req.auth!.tenantId)))
+      .where(and(eq(roles.id, roleId), eq(roles.tenantId, req.auth!.tenantId), eq(roles.isSystem, false)))
       .returning();
 
     if (!updated) {
@@ -194,13 +233,31 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid user data" });
     }
+
+    const [targetRole] = await db
+      .select()
+      .from(roles)
+      .where(eq(roles.id, parsed.data.roleId))
+      .limit(1);
+
+    if (!targetRole) {
+      return res.status(404).json({ error: "Selected role was not found." });
+    }
+    if (targetRole.tenantId !== req.auth!.tenantId) {
+      return res.status(403).json({ error: "Forbidden: Cross-tenant role assignment is not allowed." });
+    }
+    const assignCheck = canAssignRoleSlug(req.auth!, targetRole.slug);
+    if (!assignCheck.ok) {
+      return res.status(403).json({ error: assignCheck.error });
+    }
+
     const passwordHash = await bcrypt.hash(parsed.data.password, 10);
     const [created] = await db
       .insert(users)
       .values({
         uid: `usr-${crypto.randomUUID()}`,
         tenantId: req.auth!.tenantId,
-        roleId: parsed.data.roleId,
+        roleId: targetRole.id,
         email: parsed.data.email.trim().toLowerCase(),
         mobile: parsed.data.mobile || null,
         passwordHash,
@@ -239,18 +296,75 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
 router.patch("/users/:id", requirePermission("roles", "update"), async (req: AuthRequest, res) => {
   try {
     const userId = Number(req.params.id);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: "Invalid user ID." });
+    }
+
     const { isActive, roleId, newPassword } = req.body as {
       isActive?: boolean;
       roleId?: number;
       newPassword?: string;
     };
 
+    const [existingTarget] = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    if (!existingTarget) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    if (existingTarget.tenantId !== req.auth!.tenantId) {
+      return res.status(403).json({ error: "Forbidden: Cross-tenant user modification is not allowed." });
+    }
+
+    const [currentTargetRole] = await db
+      .select()
+      .from(roles)
+      .where(eq(roles.id, existingTarget.roleId))
+      .limit(1);
+
+    if (
+      currentTargetRole &&
+      PRIVILEGED_ASSIGNMENT_SLUGS.has(currentTargetRole.slug) &&
+      !req.auth!.isPlatformAdmin &&
+      req.auth!.roleSlug !== "org_owner"
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: Insufficient privileges to modify this privileged account.",
+      });
+    }
+
     const updates: Partial<typeof users.$inferInsert> = {};
     if (isActive === false && userId === req.auth!.userId) {
       return res.status(400).json({ error: "You cannot deactivate your own active account." });
     }
     if (typeof isActive === "boolean") updates.isActive = isActive;
-    if (typeof roleId === "number") updates.roleId = roleId;
+
+    if (typeof roleId === "number") {
+      if (userId === req.auth!.userId && roleId !== existingTarget.roleId && !req.auth!.isPlatformAdmin) {
+        return res.status(403).json({ error: "Forbidden: You cannot escalate or change your own role." });
+      }
+      const [newRole] = await db
+        .select()
+        .from(roles)
+        .where(eq(roles.id, roleId))
+        .limit(1);
+
+      if (!newRole) {
+        return res.status(404).json({ error: "Selected role was not found." });
+      }
+      if (newRole.tenantId !== req.auth!.tenantId) {
+        return res.status(403).json({ error: "Forbidden: Cross-tenant role assignment is not allowed." });
+      }
+      const assignCheck = canAssignRoleSlug(req.auth!, newRole.slug);
+      if (!assignCheck.ok) {
+        return res.status(403).json({ error: assignCheck.error });
+      }
+      updates.roleId = newRole.id;
+    }
+
     if (newPassword && newPassword.length >= 6) {
       updates.passwordHash = await bcrypt.hash(newPassword, 10);
     }

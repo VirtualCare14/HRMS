@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { AuthProvider, useAuth } from "./context/AuthContext.tsx";
 import { AppShell, type NavKey } from "./components/layout/AppShell.tsx";
 import { LoginPage } from "./pages/LoginPage.tsx";
+import { ChangePasswordPage } from "./pages/ChangePasswordPage.tsx";
 import { OverviewPage } from "./pages/OverviewPage.tsx";
 import { EmployeesPage } from "./pages/EmployeesPage.tsx";
 import { OrganizationPage } from "./pages/OrganizationPage.tsx";
@@ -13,9 +14,11 @@ import { WorkspacePage } from "./pages/WorkspacePage.tsx";
 import { AnnouncementsPage } from "./pages/AnnouncementsPage.tsx";
 import { AccessRolesPage } from "./pages/AccessRolesPage.tsx";
 import { SettingsReportsPage } from "./pages/SettingsReportsPage.tsx";
+import { PlatformOrganizationsPage } from "./pages/PlatformOrganizationsPage.tsx";
 
 const VALID_NAVS: NavKey[] = [
   "overview",
+  "platform_orgs",
   "employees",
   "organization",
   "attendance",
@@ -66,6 +69,7 @@ function HrmsAppInner() {
     if (!user) return;
     const moduleMap: Record<NavKey, string> = {
       overview: "overview",
+      platform_orgs: "overview",
       employees: "employees",
       organization: "organization",
       attendance: "attendance",
@@ -76,7 +80,10 @@ function HrmsAppInner() {
       access: "roles",
       settings: "settings",
     };
-    if (!hasPermission(moduleMap[activeNav], "read")) {
+    if (
+      (activeNav === "platform_orgs" && !user.isPlatformAdmin) ||
+      !hasPermission(moduleMap[activeNav], "read")
+    ) {
       setActiveNav("overview");
     }
   }, [activeNav, hasPermission, user]);
@@ -93,6 +100,10 @@ function HrmsAppInner() {
     return <LoginPage />;
   }
 
+  if (user.mustChangePassword && !user.isPlatformAdmin) {
+    return <ChangePasswordPage />;
+  }
+
   return (
     <>
       <AppShell
@@ -106,6 +117,9 @@ function HrmsAppInner() {
       >
         {activeNav === "overview" && (
           <OverviewPage onNavigate={handleNavigate} onNotify={onNotify} />
+        )}
+        {activeNav === "platform_orgs" && user.isPlatformAdmin && (
+          <PlatformOrganizationsPage onNotify={onNotify} />
         )}
         {activeNav === "employees" && (
           <EmployeesPage

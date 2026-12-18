@@ -13,8 +13,10 @@ import {
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  isTenantWideScope,
   requireAuth,
   requirePermission,
+  resolveAccessScope,
 } from "../middleware/auth.ts";
 import { createAndEmitNotification, recordAuditLog } from "../services/realtime.ts";
 
@@ -61,25 +63,42 @@ router.get("/", requirePermission("attendance", "read"), async (req: AuthRequest
       db.select().from(shifts).where(eq(shifts.tenantId, tid)),
     ]);
 
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    const managerScoped = scope === "manager_mss";
+    const managerEmpId = req.auth!.employeeId;
+
+    const visibleEmpList = tenantWide
+      ? empList
+      : managerEmpId
+      ? empList.filter(
+          (e) =>
+            e.id === managerEmpId || (managerScoped && e.reportingManagerId === managerEmpId)
+        )
+      : [];
+    const allowedEmpIds = tenantWide ? null : new Set(visibleEmpList.map((e) => e.id));
+
     const empMap = Object.fromEntries(empList.map((e) => [e.id, e]));
     const deptMap = Object.fromEntries(deptList.map((d) => [d.id, d.name]));
     const branchMap = Object.fromEntries(branchList.map((b) => [b.id, b.name]));
     const shiftMap = Object.fromEntries(shiftList.map((s) => [s.id, s.name]));
 
-    let enriched = records.map((r) => {
-      const emp = empMap[r.employeeId];
-      return {
-        ...r,
-        employeeCode: emp?.employeeCode || "",
-        employeeName: emp?.fullName || "Unknown",
-        avatarUrl: emp?.avatarUrl || null,
-        departmentId: emp?.departmentId || null,
-        departmentName: emp?.departmentId ? deptMap[emp.departmentId] || "—" : "—",
-        branchId: emp?.branchId || null,
-        branchName: emp?.branchId ? branchMap[emp.branchId] || "—" : "—",
-        shiftName: r.shiftId ? shiftMap[r.shiftId] || "Standard" : "Standard",
-      };
-    });
+    let enriched = records
+      .filter((r) => !allowedEmpIds || allowedEmpIds.has(r.employeeId))
+      .map((r) => {
+        const emp = empMap[r.employeeId];
+        return {
+          ...r,
+          employeeCode: emp?.employeeCode || "",
+          employeeName: emp?.fullName || "Unknown",
+          avatarUrl: emp?.avatarUrl || null,
+          departmentId: emp?.departmentId || null,
+          departmentName: emp?.departmentId ? deptMap[emp.departmentId] || "—" : "—",
+          branchId: emp?.branchId || null,
+          branchName: emp?.branchId ? branchMap[emp.branchId] || "—" : "—",
+          shiftName: r.shiftId ? shiftMap[r.shiftId] || "Standard" : "Standard",
+        };
+      });
 
     if (departmentId) enriched = enriched.filter((r) => r.departmentId === departmentId);
     if (branchId) enriched = enriched.filter((r) => r.branchId === branchId);
@@ -88,7 +107,7 @@ router.get("/", requirePermission("attendance", "read"), async (req: AuthRequest
     res.json({
       records: enriched,
       meta: {
-        employees: empList,
+        employees: visibleEmpList,
         departments: deptList,
         branches: branchList,
         shifts: shiftList,
@@ -279,14 +298,22 @@ router.get("/regularizations", async (req: AuthRequest, res) => {
     const empList = await db.select().from(employees).where(eq(employees.tenantId, tid));
     const empMap = Object.fromEntries(empList.map((e) => [e.id, e]));
 
-    // Scope for ESS / MSS if user doesn't have full attendance read
-    const canViewAll = req.auth!.permissions?.attendance?.read || req.auth!.roleSlug === "super_admin";
+    // Scope for ESS / MSS; only explicit Platform/Org/HR Admin roles get tenant-wide visibility
+    const scope = resolveAccessScope(req.auth!);
+    const canViewAll = isTenantWideScope(req.auth!);
+    const managerScoped = scope === "manager_mss";
+    const managerEmpId = req.auth!.employeeId;
     const filtered = canViewAll
       ? rows
-      : rows.filter((r) => {
+      : managerEmpId
+      ? rows.filter((r) => {
           const emp = empMap[r.employeeId];
-          return r.employeeId === req.auth!.employeeId || emp?.reportingManagerId === req.auth!.employeeId;
-        });
+          return (
+            r.employeeId === managerEmpId ||
+            (managerScoped && emp?.reportingManagerId === managerEmpId)
+          );
+        })
+      : [];
 
     res.json({
       regularizations: filtered.map((r) => ({
@@ -342,6 +369,35 @@ router.post("/regularizations/:id/review", requirePermission("attendance", "appr
       return res.status(400).json({ error: "Decision must be approved or rejected" });
     }
     const tid = req.auth!.tenantId;
+
+    const [existingReg] = await db
+      .select()
+      .from(attendanceRegularizations)
+      .where(and(eq(attendanceRegularizations.id, regId), eq(attendanceRegularizations.tenantId, tid)))
+      .limit(1);
+
+    if (!existingReg) {
+      return res.status(404).json({ error: "Regularization request not found" });
+    }
+
+    if (!isTenantWideScope(req.auth!)) {
+      if (resolveAccessScope(req.auth!) !== "manager_mss" || !req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: No employee profile is linked to your manager account.",
+        });
+      }
+      const [targetEmp] = await db
+        .select({ id: employees.id, reportingManagerId: employees.reportingManagerId })
+        .from(employees)
+        .where(and(eq(employees.id, existingReg.employeeId), eq(employees.tenantId, tid)))
+        .limit(1);
+
+      if (!targetEmp || targetEmp.reportingManagerId !== req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: You can only review attendance regularizations for your direct reports.",
+        });
+      }
+    }
 
     const [reg] = await db
       .update(attendanceRegularizations)

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -112,11 +112,11 @@ router.put("/profile", requirePermission("organization", "update"), async (req: 
   }
 });
 
-// Super Admin: Create new organization tenant
+// Platform Super Admin: Create new organization tenant
 router.post("/tenants", async (req: AuthRequest, res) => {
   try {
-    if (req.auth!.roleSlug !== "super_admin") {
-      return res.status(403).json({ error: "Forbidden: Super Admin access required" });
+    if (!req.auth!.isPlatformAdmin) {
+      return res.status(403).json({ error: "Forbidden: Platform Super Admin access required" });
     }
     const schema = z.object({
       name: z.string().min(2),
@@ -176,11 +176,26 @@ router.post("/branches", requirePermission("organization", "create"), async (req
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid branch payload" });
     }
+    const tid = req.auth!.tenantId;
+    const cleanName = parsed.data.name.trim();
+    const [dupBranch] = await db
+      .select({ id: branches.id })
+      .from(branches)
+      .where(and(eq(branches.tenantId, tid), sql`LOWER(TRIM(${branches.name})) = ${cleanName.toLowerCase()}`))
+      .limit(1);
+    if (dupBranch) {
+      return res.status(409).json({ error: "A branch with this name already exists in your organization." });
+    }
+
     const [created] = await db
       .insert(branches)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         ...parsed.data,
+        name: cleanName,
+        code: parsed.data.code.trim().toUpperCase(),
+        city: parsed.data.city.trim(),
+        country: parsed.data.country.trim(),
       })
       .returning();
     res.status(201).json({ branch: created });
@@ -216,11 +231,24 @@ router.post("/departments", requirePermission("organization", "create"), async (
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid department data" });
     }
+    const tid = req.auth!.tenantId;
+    const cleanName = parsed.data.name.trim();
+    const [dupDept] = await db
+      .select({ id: departments.id })
+      .from(departments)
+      .where(and(eq(departments.tenantId, tid), sql`LOWER(TRIM(${departments.name})) = ${cleanName.toLowerCase()}`))
+      .limit(1);
+    if (dupDept) {
+      return res.status(409).json({ error: "A department with this name already exists in your organization." });
+    }
+
     const [created] = await db
       .insert(departments)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         ...parsed.data,
+        name: cleanName,
+        code: parsed.data.code.trim().toUpperCase(),
       })
       .returning();
     res.status(201).json({ department: created });
@@ -255,11 +283,23 @@ router.post("/designations", requirePermission("organization", "create"), async 
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid designation data" });
     }
+    const tid = req.auth!.tenantId;
+    const cleanTitle = parsed.data.title.trim();
+    const [dupDesig] = await db
+      .select({ id: designations.id })
+      .from(designations)
+      .where(and(eq(designations.tenantId, tid), sql`LOWER(TRIM(${designations.title})) = ${cleanTitle.toLowerCase()}`))
+      .limit(1);
+    if (dupDesig) {
+      return res.status(409).json({ error: "A designation with this title already exists in your organization." });
+    }
+
     const [created] = await db
       .insert(designations)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         ...parsed.data,
+        title: cleanTitle,
       })
       .returning();
     res.status(201).json({ designation: created });
