@@ -197,39 +197,51 @@ export async function authenticateBearerToken(
     let resolvedUser: typeof users.$inferSelect | undefined;
     let tokenId: string | undefined;
 
-    // 1. Try internal JWT first
-    try {
-      const decoded = verifyJwtToken(token);
-      if (decoded?.userId && decoded?.tokenId) {
-        const [session] = await db
-          .select()
-          .from(userSessions)
-          .where(
-            and(
-              eq(userSessions.tokenId, decoded.tokenId),
-              isNull(userSessions.revokedAt)
-            )
-          )
-          .limit(1);
+    // Decode header strictly for token-type routing (never trust unverified claims)
+    const unverified = jwt.decode(token, { complete: true }) as {
+      header?: { alg?: unknown; kid?: unknown };
+    } | null;
+    const headerAlg = typeof unverified?.header?.alg === "string" ? unverified.header.alg : null;
+    const headerKid = typeof unverified?.header?.kid === "string" ? unverified.header.kid : null;
+    const isFirebaseTokenCandidate = Boolean(headerKid && headerAlg && headerAlg !== "HS256");
 
-        if (!session || new Date(session.expiresAt) < new Date()) {
-          return { ok: false, status: 401, error: "Session expired or revoked. Please sign in again." };
-        }
-
-        const [u] = await db
-          .select()
-          .from(users)
-          .where(eq(users.id, decoded.userId))
-          .limit(1);
-        resolvedUser = u;
-        tokenId = decoded.tokenId;
+    if (!isFirebaseTokenCandidate) {
+      // 1. Verify internal HS256 JWT; never fall through to Firebase Admin for non-Firebase tokens
+      let decoded: ReturnType<typeof verifyJwtToken>;
+      try {
+        decoded = verifyJwtToken(token);
+      } catch {
+        return { ok: false, status: 401, error: "Unauthorized: Invalid or expired token" };
       }
-    } catch {
-      // Not an internal JWT; fall through to Firebase ID Token verification
-    }
 
-    // 2. Try Firebase ID Token (strictly existing, pre-authorized UIDs only — no auto-provisioning)
-    if (!resolvedUser) {
+      if (decoded?.type === "refresh" || !decoded?.userId || !decoded?.tokenId) {
+        return { ok: false, status: 401, error: "Unauthorized: Invalid or expired token" };
+      }
+
+      const [session] = await db
+        .select()
+        .from(userSessions)
+        .where(
+          and(
+            eq(userSessions.tokenId, decoded.tokenId),
+            isNull(userSessions.revokedAt)
+          )
+        )
+        .limit(1);
+
+      if (!session || new Date(session.expiresAt) < new Date()) {
+        return { ok: false, status: 401, error: "Session expired or revoked. Please sign in again." };
+      }
+
+      const [u] = await db
+        .select()
+        .from(users)
+        .where(eq(users.id, decoded.userId))
+        .limit(1);
+      resolvedUser = u;
+      tokenId = decoded.tokenId;
+    } else {
+      // 2. Verify Firebase ID Token (RS256 with kid; strictly existing, pre-authorized UIDs only)
       const decodedFirebase = await adminAuth.verifyIdToken(token, true);
       const [existingByUid] = await db
         .select()
