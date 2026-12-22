@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { CalendarDays, Check, Clock, Download, Layers, Plus, Users, X } from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
+import { getLocalDateString, getLocalTimeString } from "../lib/localTime.ts";
 import { ApplyLeaveDrawer } from "../components/leave/ApplyLeaveDrawer.tsx";
 import { RejectLeaveDrawer } from "../components/leave/RejectLeaveDrawer.tsx";
 import {
@@ -75,7 +76,7 @@ export const WorkspacePage: React.FC<{
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<any>("/api/dashboard/workspace");
+      const res = await apiFetch<any>(`/api/dashboard/workspace?localDate=${getLocalDateString()}`);
       setData(res);
       setLeaveForm((f) => {
         const types: any[] = res.leaveTypes || [];
@@ -129,7 +130,11 @@ export const WorkspacePage: React.FC<{
     try {
       await apiFetch("/api/attendance/clock", {
         method: "POST",
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          clientDate: getLocalDateString(),
+          clientTime: getLocalTimeString(),
+        }),
       });
       onNotify(action === "in" ? "Checked in" : "Checked out");
       load();

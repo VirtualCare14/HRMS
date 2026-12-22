@@ -212,12 +212,25 @@ router.post("/clock", async (req: AuthRequest, res) => {
     if (!req.auth!.employeeId) {
       return res.status(400).json({ error: "No employee profile linked to your account." });
     }
-    const { action } = req.body as { action: "in" | "out" };
+    const { action, clientDate, clientTime } = req.body as {
+      action: "in" | "out";
+      clientDate?: string;
+      clientTime?: string;
+    };
     const tid = req.auth!.tenantId;
     const empId = req.auth!.employeeId;
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
-    const timeStr = now.toTimeString().slice(0, 5);
+    const serverDate = now.toISOString().slice(0, 10);
+    const isValidClientDate =
+      typeof clientDate === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(clientDate) &&
+      Math.abs(Date.parse(`${clientDate}T00:00:00Z`) - Date.parse(`${serverDate}T00:00:00Z`)) <=
+        86_400_000;
+    const isValidClientTime =
+      typeof clientTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(clientTime);
+
+    const today = isValidClientDate ? clientDate! : serverDate;
+    const timeStr = isValidClientTime ? clientTime! : now.toTimeString().slice(0, 5);
 
     const [existing] = await db
       .select()

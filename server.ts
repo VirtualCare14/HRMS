@@ -20,6 +20,7 @@ import platformRoutes from "./src/server/routes/platform.ts";
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const server = http.createServer(app);
   const PORT = Number(process.env.PORT || 3000);
 

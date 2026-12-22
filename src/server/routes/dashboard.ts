@@ -27,12 +27,19 @@ import { ensureDefaultLeaveTypes } from "./leave.ts";
 const router = Router();
 router.use(requireAuth);
 
+function resolveLocalDateParam(raw: unknown): string {
+  if (typeof raw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return raw;
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
 // Role-adapted dashboard summary
 router.get("/overview", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
     const roleSlug = req.auth!.roleSlug;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = resolveLocalDateParam(req.query.localDate);
 
     const formatPctTrend = (pct: number, positiveWhenHigher = true, label?: string) => {
       const rounded = Math.abs(pct) < 0.05 ? 0 : Number(pct.toFixed(1));
@@ -725,7 +732,7 @@ router.get("/workspace", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
     const empId = req.auth!.employeeId;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = resolveLocalDateParam(req.query.localDate);
 
     const [
       empList,

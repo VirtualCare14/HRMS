@@ -116,20 +116,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         headers.set("x-tenant-id", String(activeTenantOverride));
       }
 
-      let res = await fetch(url, { ...options, headers });
+      let res = await fetch(url, {
+        ...options,
+        credentials: options.credentials ?? "include",
+        headers,
+      });
 
       // Attempt refresh if JWT expired
-      if (res.status === 401 && authModeRef.current === "jwt" && refreshTokenRef.current) {
+      if (res.status === 401 && authModeRef.current === "jwt") {
         const refreshRes = await fetch("/api/auth/refresh", {
           method: "POST",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refreshToken: refreshTokenRef.current }),
+          body: JSON.stringify(
+            refreshTokenRef.current ? { refreshToken: refreshTokenRef.current } : {}
+          ),
         });
         if (refreshRes.ok) {
           const data = (await refreshRes.json()) as { accessToken: string };
           tokenRef.current = data.accessToken;
           headers.set("Authorization", `Bearer ${data.accessToken}`);
-          res = await fetch(url, { ...options, headers });
+          res = await fetch(url, {
+            ...options,
+            credentials: options.credentials ?? "include",
+            headers,
+          });
+        } else {
+          localStorage.removeItem("stratahr_has_session");
+          authModeRef.current = null;
+          tokenRef.current = null;
+          refreshTokenRef.current = null;
+          setUser(null);
         }
       }
 
@@ -175,18 +192,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [apiFetch]);
 
-  // Listen to Firebase Auth state (handles Google Sign-In persistence across reloads)
+  // Restore JWT session via HttpOnly refresh cookie and listen to Firebase Auth state on mount
   useEffect(() => {
+    let cancelled = false;
+    let firebaseResolved = false;
+    let jwtRestoreDone = false;
+
+    const finishIfReady = () => {
+      if (!cancelled && firebaseResolved && jwtRestoreDone) {
+        setLoading(false);
+      }
+    };
+
+    const restoreJwtSession = async () => {
+      try {
+        if (localStorage.getItem("stratahr_has_session") === "1") {
+          const res = await fetch("/api/auth/refresh", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { accessToken: string };
+            if (!cancelled && data.accessToken) {
+              authModeRef.current = "jwt";
+              tokenRef.current = data.accessToken;
+              await loadSessionContext();
+              await refreshNotifications();
+            }
+          } else {
+            localStorage.removeItem("stratahr_has_session");
+          }
+        }
+      } catch {
+        // Ignore transient network errors; user falls back to login screen
+      } finally {
+        jwtRestoreDone = true;
+        finishIfReady();
+      }
+    };
+
+    void restoreJwtSession();
+
     const unsub = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       if (fbUser && authModeRef.current !== "jwt") {
         authModeRef.current = "firebase";
         tokenRef.current = await fbUser.getIdToken();
         await loadSessionContext();
       }
-      setLoading(false);
+      firebaseResolved = true;
+      finishIfReady();
     });
-    return () => unsub();
-  }, [loadSessionContext]);
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [loadSessionContext, refreshNotifications]);
 
   // Reload session & notifications when Super Admin switches tenant
   useEffect(() => {
@@ -335,6 +398,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }) => {
     const res = await fetch("/api/auth/login", {
       method: "POST",
+      credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params),
     });
@@ -342,6 +406,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!res.ok) {
       throw new Error(data.error || "Sign in failed");
     }
+    localStorage.setItem("stratahr_has_session", "1");
     authModeRef.current = "jwt";
     tokenRef.current = data.accessToken;
     refreshTokenRef.current = data.refreshToken;
@@ -390,6 +455,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await signOut(firebaseAuth);
       }
     } finally {
+      localStorage.removeItem("stratahr_has_session");
       authModeRef.current = null;
       tokenRef.current = null;
       refreshTokenRef.current = null;

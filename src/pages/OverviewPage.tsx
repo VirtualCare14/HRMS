@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
+import { getLocalDateString, getLocalTimeString } from "../lib/localTime.ts";
 import {
   Avatar,
   Drawer,
@@ -190,7 +191,7 @@ export const OverviewPage: React.FC<{
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch("/api/dashboard/overview");
+      const res = await apiFetch(`/api/dashboard/overview?localDate=${getLocalDateString()}`);
       setData(res);
     } catch (err: any) {
       onNotify(err.message || "Failed to load dashboard", "err");
@@ -208,7 +209,11 @@ export const OverviewPage: React.FC<{
     try {
       await apiFetch("/api/attendance/clock", {
         method: "POST",
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          clientDate: getLocalDateString(),
+          clientTime: getLocalTimeString(),
+        }),
       });
       onNotify(action === "in" ? "Checked in successfully" : "Checked out successfully");
       load();

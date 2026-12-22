@@ -46,6 +46,7 @@ import {
   getTableRowClass,
   useTableSelection,
 } from "../components/ui/TableSelection.tsx";
+import { getLocalDateString } from "../lib/localTime.ts";
 
 export const AttendancePage: React.FC<{
   onNotify: (msg: string, tone?: "ok" | "err") => void;
@@ -54,8 +55,8 @@ export const AttendancePage: React.FC<{
 }> = ({ onNotify, initialIntent, onConsumeIntent }) => {
   const { apiFetch, hasPermission } = useAuth();
   const [tab, setTab] = useState<"logs" | "regularizations" | "biometric">("logs");
-  const today = new Date().toISOString().slice(0, 10);
-  const weekAgo = new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10);
+  const today = getLocalDateString();
+  const weekAgo = getLocalDateString(new Date(Date.now() - 6 * 86400000));
 
   const [startDate, setStartDate] = useState(today);
   const [endDate, setEndDate] = useState(today);

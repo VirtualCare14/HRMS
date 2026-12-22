@@ -29,6 +29,61 @@ void _devOnlySeed;
 
 const router = Router();
 
+const REFRESH_COOKIE_NAME = "stratahr_refresh";
+const REFRESH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isHttpsRequest(req: import("express").Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  return typeof proto === "string" && proto.split(",")[0].trim().toLowerCase() === "https";
+}
+
+function setRefreshCookie(
+  res: import("express").Response,
+  req: import("express").Request,
+  refreshToken: string
+) {
+  res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttpsRequest(req),
+    path: "/api/auth",
+    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+  });
+}
+
+function clearRefreshCookie(
+  res: import("express").Response,
+  req: import("express").Request
+) {
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttpsRequest(req),
+    path: "/api/auth",
+  });
+}
+
+function readCookie(req: import("express").Request, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return undefined;
+}
+
 const loginSchema = z.object({
   loginMethod: z.enum(["workspace_code", "subdomain"]).default("workspace_code"),
   workspaceCode: z.string().optional(),
@@ -327,6 +382,8 @@ router.post("/login", async (req, res) => {
       .where(and(eq(employees.tenantId, tenantRow.id), eq(employees.userId, userRow.id)))
       .limit(1);
 
+    setRefreshCookie(res, req, refreshToken);
+
     res.json({
       accessToken,
       refreshToken,
@@ -400,12 +457,14 @@ router.post("/google-session", async (req, res) => {
 // Refresh JWT access token
 router.post("/refresh", async (req, res) => {
   try {
-    const { refreshToken } = req.body as { refreshToken?: string };
+    const bodyToken = (req.body as { refreshToken?: string } | undefined)?.refreshToken;
+    const refreshToken = bodyToken || readCookie(req, REFRESH_COOKIE_NAME);
     if (!refreshToken) {
-      return res.status(400).json({ error: "Refresh token required" });
+      return res.status(401).json({ error: "Refresh token required" });
     }
     const decoded = verifyJwtToken(refreshToken);
     if (decoded.type !== "refresh") {
+      clearRefreshCookie(res, req);
       return res.status(401).json({ error: "Invalid refresh token type" });
     }
     const [session] = await db
@@ -415,6 +474,7 @@ router.post("/refresh", async (req, res) => {
       .limit(1);
 
     if (!session || session.revokedAt || new Date(session.expiresAt) < new Date()) {
+      clearRefreshCookie(res, req);
       return res.status(401).json({ error: "Refresh session expired or revoked" });
     }
 
@@ -425,6 +485,7 @@ router.post("/refresh", async (req, res) => {
     });
     res.json({ accessToken });
   } catch {
+    clearRefreshCookie(res, req);
     res.status(401).json({ error: "Invalid refresh token" });
   }
 });
@@ -547,6 +608,8 @@ router.post("/change-password", requireAuth, async (req: AuthRequest, res) => {
         ipAddress: req.ip || "127.0.0.1",
       });
     });
+
+    setRefreshCookie(res, req, refreshToken);
 
     res.json({
       ok: true,
@@ -816,6 +879,7 @@ router.post("/logout", requireAuth, async (req: AuthRequest, res) => {
         .set({ revokedAt: new Date() })
         .where(eq(userSessions.tokenId, req.auth.tokenId));
     }
+    clearRefreshCookie(res, req);
     res.json({ ok: true });
   } catch (err) {
     console.error("Logout failed:", err);
