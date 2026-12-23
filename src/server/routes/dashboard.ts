@@ -21,25 +21,25 @@ import {
   tenants,
   users,
 } from "../../db/schema.ts";
-import { type AuthRequest, requireAuth } from "../middleware/auth.ts";
+import {
+  type AuthRequest,
+  isTenantWideScope,
+  requireAuth,
+  resolveAccessScope,
+  resolveAllowedBranchIds,
+} from "../middleware/auth.ts";
 import { ensureDefaultLeaveTypes } from "./leave.ts";
+import { evaluateAttendanceRule } from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
-
-function resolveLocalDateParam(raw: unknown): string {
-  if (typeof raw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    return raw;
-  }
-  return new Date().toISOString().slice(0, 10);
-}
 
 // Role-adapted dashboard summary
 router.get("/overview", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
     const roleSlug = req.auth!.roleSlug;
-    const today = resolveLocalDateParam(req.query.localDate);
+    const today = new Date().toISOString().slice(0, 10);
 
     const formatPctTrend = (pct: number, positiveWhenHigher = true, label?: string) => {
       const rounded = Math.abs(pct) < 0.05 ? 0 : Number(pct.toFixed(1));
@@ -58,8 +58,8 @@ router.get("/overview", async (req: AuthRequest, res) => {
       return d.toISOString().slice(0, 10);
     };
 
-    // Platform Super Admin platform-level dashboard + current tenant context
-    if (req.auth!.isPlatformAdmin) {
+    // Platform Super Admin platform-level dashboard (only when in platform workspace)
+    if (req.auth!.isPlatformAdmin && req.auth!.workspaceCode === "ORANGE_VIRTUAL") {
       const [allTenants, allUsers, allEmps, recentLogs] = await Promise.all([
         db.select().from(tenants),
         db.select().from(users),
@@ -109,14 +109,14 @@ router.get("/overview", async (req: AuthRequest, res) => {
     }
 
     const [
-      empList,
-      deptList,
-      todayAttendance,
-      allAttendance,
-      leaveReqs,
-      regReqs,
-      shiftReqs,
-      holidayList,
+      rawEmpList,
+      rawDeptList,
+      rawTodayAttendance,
+      rawAllAttendance,
+      rawLeaveReqs,
+      rawRegReqs,
+      rawShiftReqs,
+      rawHolidayList,
       announcementList,
       leaveTypeList,
     ] = await Promise.all([
@@ -156,6 +156,41 @@ router.get("/overview", async (req: AuthRequest, res) => {
         .limit(4),
       db.select().from(leaveTypes).where(eq(leaveTypes.tenantId, tid)),
     ]);
+
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    const empList =
+      allowedBranchIds === null
+        ? rawEmpList
+        : rawEmpList.filter((e) => e.branchId !== null && allowedBranchIds.includes(e.branchId));
+    const allowedEmpIds = allowedBranchIds === null ? null : new Set(empList.map((e) => e.id));
+    const deptList =
+      allowedBranchIds === null
+        ? rawDeptList
+        : rawDeptList.filter(
+            (d) =>
+              d.branchId === null ||
+              allowedBranchIds.includes(d.branchId) ||
+              empList.some((e) => e.departmentId === d.id)
+          );
+    const todayAttendance = allowedEmpIds
+      ? rawTodayAttendance.filter((a) => allowedEmpIds.has(a.employeeId))
+      : rawTodayAttendance;
+    const allAttendance = allowedEmpIds
+      ? rawAllAttendance.filter((a) => allowedEmpIds.has(a.employeeId))
+      : rawAllAttendance;
+    const leaveReqs = allowedEmpIds
+      ? rawLeaveReqs.filter((l) => allowedEmpIds.has(l.employeeId))
+      : rawLeaveReqs;
+    const regReqs = allowedEmpIds
+      ? rawRegReqs.filter((r) => allowedEmpIds.has(r.employeeId))
+      : rawRegReqs;
+    const shiftReqs = allowedEmpIds
+      ? rawShiftReqs.filter((s) => allowedEmpIds.has(s.employeeId))
+      : rawShiftReqs;
+    const holidayList =
+      allowedBranchIds === null
+        ? rawHolidayList
+        : rawHolidayList.filter((h) => h.branchId === null || allowedBranchIds.includes(h.branchId));
 
     const empMap = Object.fromEntries(empList.map((e) => [e.id, e]));
     const ltMap = Object.fromEntries(leaveTypeList.map((l) => [l.id, l.name]));
@@ -732,7 +767,7 @@ router.get("/workspace", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
     const empId = req.auth!.employeeId;
-    const today = resolveLocalDateParam(req.query.localDate);
+    const today = new Date().toISOString().slice(0, 10);
 
     const [
       empList,
@@ -947,7 +982,7 @@ router.get("/workspace", async (req: AuthRequest, res) => {
   }
 });
 
-// Global Search across Employees, Departments, Branches, Leave Types, Announcements
+// Global Search across Employees, Departments, Announcements (scoped to caller access)
 router.get("/search", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
@@ -960,14 +995,25 @@ router.get("/search", async (req: AuthRequest, res) => {
       db.select().from(announcements).where(eq(announcements.tenantId, tid)),
     ]);
 
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    const myEmp = req.auth!.employeeId ? empList.find((e) => e.id === req.auth!.employeeId) : null;
     const results: Array<{ type: string; id: number; title: string; subtitle: string; route: string }> = [];
 
     if (
       req.auth!.permissions?.employees?.read ||
-      req.auth!.isPlatformAdmin ||
-      req.auth!.roleSlug === "org_owner"
+      tenantWide
     ) {
-      for (const e of empList) {
+      const visibleEmps = tenantWide
+        ? empList
+        : req.auth!.employeeId
+        ? empList.filter(
+            (e) =>
+              e.id === req.auth!.employeeId ||
+              (scope === "manager_mss" && e.reportingManagerId === req.auth!.employeeId)
+          )
+        : [];
+      for (const e of visibleEmps) {
         if (
           e.fullName.toLowerCase().includes(q) ||
           e.employeeCode.toLowerCase().includes(q) ||
@@ -996,7 +1042,19 @@ router.get("/search", async (req: AuthRequest, res) => {
       }
     }
 
+    const canManageAnn = tenantWide || Boolean(req.auth!.permissions?.announcements?.create);
     for (const a of annList) {
+      if (!canManageAnn) {
+        const visible =
+          a.audienceType === "organization" ||
+          (a.audienceType === "department" && myEmp?.departmentId === a.targetDepartmentId) ||
+          (a.audienceType === "branch" && myEmp?.branchId === a.targetBranchId) ||
+          (a.audienceType === "selected" &&
+            myEmp &&
+            Array.isArray(a.targetEmployeeIds) &&
+            a.targetEmployeeIds.includes(myEmp.id));
+        if (!visible) continue;
+      }
       if (a.title.toLowerCase().includes(q)) {
         results.push({
           type: "Announcement",
@@ -1015,11 +1073,34 @@ router.get("/search", async (req: AuthRequest, res) => {
   }
 });
 
-// Phase 1 Reports & Analytics
+// Reports & Analytics (restricted to HR/Admin tenant-wide or manager direct-reports scope)
 router.get("/reports", async (req: AuthRequest, res) => {
   try {
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    const canViewReports =
+      tenantWide ||
+      scope === "manager_mss" ||
+      Boolean(req.auth!.permissions?.settings?.read) ||
+      Boolean(req.auth!.permissions?.employees?.export);
+
+    if (!canViewReports) {
+      return res.status(403).json({
+        error: "Forbidden: Analytics reports require HR, Admin, or Manager permissions.",
+      });
+    }
+
     const tid = req.auth!.tenantId;
-    const [empList, deptList, attList, balList, leaveReqList, leaveTypeList, rosterList, shiftList] =
+    const startDate =
+      typeof req.query.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
+        ? req.query.startDate
+        : null;
+    const endDate =
+      typeof req.query.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
+        ? req.query.endDate
+        : null;
+
+    const [allEmps, deptList, rawAttList, rawBalList, rawLeaveReqList, leaveTypeList, rawRosterList, shiftList] =
       await Promise.all([
         db.select().from(employees).where(eq(employees.tenantId, tid)),
         db.select().from(departments).where(eq(departments.tenantId, tid)),
@@ -1030,6 +1111,26 @@ router.get("/reports", async (req: AuthRequest, res) => {
         db.select().from(rosterAssignments).where(eq(rosterAssignments.tenantId, tid)),
         db.select().from(shifts).where(eq(shifts.tenantId, tid)),
       ]);
+
+    const empList = tenantWide
+      ? allEmps
+      : req.auth!.employeeId
+      ? allEmps.filter(
+          (e) =>
+            e.id === req.auth!.employeeId || e.reportingManagerId === req.auth!.employeeId
+        )
+      : [];
+    const allowedEmpIds = new Set(empList.map((e) => e.id));
+
+    const attList = rawAttList.filter((a) => {
+      if (!allowedEmpIds.has(a.employeeId)) return false;
+      if (startDate && a.attendanceDate < startDate) return false;
+      if (endDate && a.attendanceDate > endDate) return false;
+      return true;
+    });
+    const balList = rawBalList.filter((b) => allowedEmpIds.has(b.employeeId));
+    const leaveReqList = rawLeaveReqList.filter((l) => allowedEmpIds.has(l.employeeId));
+    const rosterList = rawRosterList.filter((r) => allowedEmpIds.has(r.employeeId));
 
     const deptHeadcount = deptList.map((d) => ({
       department: d.name,
@@ -1054,6 +1155,21 @@ router.get("/reports", async (req: AuthRequest, res) => {
         };
       });
 
+    let totalWorkingHours = 0;
+    let workedRecords = 0;
+    let totalOvertimeHours = 0;
+    let absentRecords = 0;
+    for (const a of attList) {
+      if (a.status === "absent") absentRecords += 1;
+      const hrs = Number(a.workingHours || 0);
+      if (hrs > 0) {
+        totalWorkingHours += hrs;
+        workedRecords += 1;
+      }
+      const ev = evaluateAttendanceRule(a.firstIn, a.lastOut, { breakMinutes: a.breakMinutes });
+      totalOvertimeHours += ev.overtimeHours;
+    }
+
     const leaveUtilization = leaveTypeList.map((lt) => {
       const matching = balList.filter((b) => b.leaveTypeId === lt.id);
       const totalAllocated = matching.reduce((s, b) => s + Number(b.allocated), 0);
@@ -1074,6 +1190,15 @@ router.get("/reports", async (req: AuthRequest, res) => {
     }));
 
     res.json({
+      scope: tenantWide ? "organization" : "team",
+      dateRange: { startDate, endDate },
+      summary: {
+        totalRecords: attList.length,
+        avgWorkingHours: workedRecords > 0 ? Number((totalWorkingHours / workedRecords).toFixed(2)) : 0,
+        totalOvertimeHours: Number(totalOvertimeHours.toFixed(2)),
+        absenteeismRate: attList.length > 0 ? Number(((absentRecords / attList.length) * 100).toFixed(1)) : 0,
+        lateCount: attList.filter((a) => a.status === "late").length,
+      },
       deptHeadcount,
       lateArrivals,
       leaveUtilization,

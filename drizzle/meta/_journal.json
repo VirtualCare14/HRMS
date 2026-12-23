@@ -8,6 +8,27 @@
       "when": 1797582257777,
       "tag": "0000_curved_stature",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797800000000,
+      "tag": "0001_branch_manager",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797900000000,
+      "tag": "0002_ess_and_projects",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798000000000,
+      "tag": "0003_dynamic_org_hierarchy",
+      "breakpoints": true
     }
   ]
 }

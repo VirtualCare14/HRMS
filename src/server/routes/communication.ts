@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -16,14 +16,19 @@ import {
   requireAuth,
   requirePermission,
 } from "../middleware/auth.ts";
-import { createAndEmitNotification, emitTenantEvent } from "../services/realtime.ts";
+import { createAndEmitNotification, emitTenantEvent, recordAuditLog } from "../services/realtime.ts";
+import { parsePositiveInt } from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
 
-// Notifications for authenticated user
+// Notifications for authenticated user (with optional search/category/unread filtering)
 router.get("/notifications", async (req: AuthRequest, res) => {
   try {
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const category = String(req.query.category || "").trim().toLowerCase();
+    const unreadOnly = req.query.unreadOnly === "true";
+
     const list = await db
       .select()
       .from(notifications)
@@ -34,9 +39,21 @@ router.get("/notifications", async (req: AuthRequest, res) => {
         )
       )
       .orderBy(desc(notifications.createdAt))
-      .limit(40);
+      .limit(60);
+
+    let filtered = list;
+    if (unreadOnly) filtered = filtered.filter((n) => !n.isRead);
+    if (category && category !== "all") {
+      filtered = filtered.filter((n) => n.category.toLowerCase() === category);
+    }
+    if (q) {
+      filtered = filtered.filter(
+        (n) => n.title.toLowerCase().includes(q) || n.message.toLowerCase().includes(q)
+      );
+    }
+
     res.json({
-      notifications: list,
+      notifications: filtered,
       unreadCount: list.filter((n) => !n.isRead).length,
     });
   } catch (err) {
@@ -47,12 +64,16 @@ router.get("/notifications", async (req: AuthRequest, res) => {
 
 router.post("/notifications/:id/read", async (req: AuthRequest, res) => {
   try {
+    const notifId = parsePositiveInt(req.params.id);
+    if (!notifId) {
+      return res.status(400).json({ error: "Invalid notification ID." });
+    }
     await db
       .update(notifications)
       .set({ isRead: true })
       .where(
         and(
-          eq(notifications.id, Number(req.params.id)),
+          eq(notifications.id, notifId),
           eq(notifications.userId, req.auth!.userId),
           eq(notifications.tenantId, req.auth!.tenantId)
         )
@@ -93,7 +114,11 @@ router.get("/announcements", async (req: AuthRequest, res) => {
       db.select().from(branches).where(eq(branches.tenantId, tid)),
       db.select({ id: users.id, fullName: users.fullName }).from(users).where(eq(users.tenantId, tid)),
       req.auth!.employeeId
-        ? db.select().from(employees).where(eq(employees.id, req.auth!.employeeId)).limit(1)
+        ? db
+            .select()
+            .from(employees)
+            .where(and(eq(employees.id, req.auth!.employeeId), eq(employees.tenantId, tid)))
+            .limit(1)
         : Promise.resolve([]),
     ]);
 
@@ -173,32 +198,126 @@ router.post("/announcements", requirePermission("announcements", "create"), asyn
     }
 
     const tid = req.auth!.tenantId;
-    const [created] = await db
-      .insert(announcements)
-      .values({
-        tenantId: tid,
-        ...parsed.data,
-        createdBy: req.auth!.userId,
-      })
-      .returning();
 
-    // Notify targeted users in real time
-    const tenantUsers = await db.select().from(users).where(eq(users.tenantId, tid));
-    for (const u of tenantUsers) {
-      if (u.id !== req.auth!.userId) {
-        await createAndEmitNotification({
-          tenantId: tid,
-          userId: u.id,
-          title: `Announcement: ${created.title}`,
-          message: created.content.slice(0, 110),
-          category: "announcement",
-          linkPath: "/announcements",
-        });
+    // Validate targeted department/branch/employees belong to this tenant
+    if (parsed.data.audienceType === "department") {
+      if (!parsed.data.targetDepartmentId) {
+        return res.status(400).json({ error: "Select a target department for department announcements." });
       }
+      const [dept] = await db
+        .select({ id: departments.id })
+        .from(departments)
+        .where(and(eq(departments.id, parsed.data.targetDepartmentId), eq(departments.tenantId, tid)))
+        .limit(1);
+      if (!dept) {
+        return res.status(400).json({ error: "Target department does not belong to this organization." });
+      }
+    }
+    if (parsed.data.audienceType === "branch") {
+      if (!parsed.data.targetBranchId) {
+        return res.status(400).json({ error: "Select a target branch for branch announcements." });
+      }
+      const [br] = await db
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, parsed.data.targetBranchId), eq(branches.tenantId, tid)))
+        .limit(1);
+      if (!br) {
+        return res.status(400).json({ error: "Target branch does not belong to this organization." });
+      }
+    }
+    if (parsed.data.audienceType === "selected") {
+      const targetIds = Array.from(new Set(parsed.data.targetEmployeeIds ?? []));
+      if (targetIds.length === 0) {
+        return res.status(400).json({ error: "Select at least one employee for targeted announcements." });
+      }
+      const validEmps = await db
+        .select({ id: employees.id })
+        .from(employees)
+        .where(and(eq(employees.tenantId, tid), inArray(employees.id, targetIds)));
+      if (validEmps.length !== targetIds.length) {
+        return res.status(400).json({ error: "One or more selected employees do not belong to this organization." });
+      }
+    }
+
+    const { created, recipientUserIds } = await db.transaction(async (tx) => {
+      const [ann] = await tx
+        .insert(announcements)
+        .values({
+          tenantId: tid,
+          ...parsed.data,
+          createdBy: req.auth!.userId,
+        })
+        .returning();
+
+      // Determine targeted recipient user IDs (never spam users outside the audience)
+      const [tenantUsers, tenantEmps] = await Promise.all([
+        tx
+          .select({ id: users.id, isActive: users.isActive })
+          .from(users)
+          .where(eq(users.tenantId, tid)),
+        tx
+          .select({
+            id: employees.id,
+            userId: employees.userId,
+            departmentId: employees.departmentId,
+            branchId: employees.branchId,
+          })
+          .from(employees)
+          .where(eq(employees.tenantId, tid)),
+      ]);
+
+      let targetUserIds: number[] = [];
+      if (ann.audienceType === "organization") {
+        targetUserIds = tenantUsers.filter((u) => u.isActive).map((u) => u.id);
+      } else if (ann.audienceType === "department") {
+        targetUserIds = tenantEmps
+          .filter((e) => e.userId && e.departmentId === ann.targetDepartmentId)
+          .map((e) => e.userId!);
+      } else if (ann.audienceType === "branch") {
+        targetUserIds = tenantEmps
+          .filter((e) => e.userId && e.branchId === ann.targetBranchId)
+          .map((e) => e.userId!);
+      } else if (ann.audienceType === "selected") {
+        const selectedSet = new Set(ann.targetEmployeeIds ?? []);
+        targetUserIds = tenantEmps
+          .filter((e) => e.userId && selectedSet.has(e.id))
+          .map((e) => e.userId!);
+      }
+
+      const uniqueRecipients = Array.from(new Set(targetUserIds)).filter(
+        (uid) => uid !== req.auth!.userId
+      );
+      return { created: ann, recipientUserIds: uniqueRecipients };
+    });
+
+    for (const userId of recipientUserIds) {
+      await createAndEmitNotification({
+        tenantId: tid,
+        userId,
+        title: `Announcement: ${created.title}`,
+        message: created.content.slice(0, 110),
+        category: "announcement",
+        linkPath: "/announcements",
+      });
     }
     emitTenantEvent(tid, "announcement:created", created);
 
-    res.status(201).json({ announcement: created });
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "announcement.published",
+      resourceType: "announcement",
+      resourceId: created.id,
+      details: {
+        audienceType: created.audienceType,
+        notifiedCount: recipientUserIds.length,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ announcement: created, notifiedCount: recipientUserIds.length });
   } catch (err) {
     console.error("Create announcement failed:", err);
     res.status(500).json({ error: "Failed to publish announcement" });
@@ -207,11 +326,26 @@ router.post("/announcements", requirePermission("announcements", "create"), asyn
 
 router.post("/announcements/:id/acknowledge", async (req: AuthRequest, res) => {
   try {
-    const annId = Number(req.params.id);
+    const annId = parsePositiveInt(req.params.id);
+    if (!annId) {
+      return res.status(400).json({ error: "Invalid announcement ID." });
+    }
+    const tid = req.auth!.tenantId;
+
+    // Verify announcement belongs to this tenant before recording acknowledgement
+    const [ann] = await db
+      .select({ id: announcements.id })
+      .from(announcements)
+      .where(and(eq(announcements.id, annId), eq(announcements.tenantId, tid)))
+      .limit(1);
+    if (!ann) {
+      return res.status(404).json({ error: "Announcement not found." });
+    }
+
     if (!req.auth!.employeeId) {
       return res.json({ ok: true });
     }
-    const tid = req.auth!.tenantId;
+
     const [existing] = await db
       .select()
       .from(announcementReads)
@@ -228,7 +362,7 @@ router.post("/announcements/:id/acknowledge", async (req: AuthRequest, res) => {
       await db
         .update(announcementReads)
         .set({ acknowledgedAt: new Date() })
-        .where(eq(announcementReads.id, existing.id));
+        .where(and(eq(announcementReads.id, existing.id), eq(announcementReads.tenantId, tid)));
     } else {
       await db.insert(announcementReads).values({
         tenantId: tid,

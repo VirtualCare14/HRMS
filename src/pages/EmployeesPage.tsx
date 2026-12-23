@@ -25,6 +25,11 @@ import {
 import { useAuth } from "../context/AuthContext.tsx";
 import { EmployeePhotoPicker } from "../components/employees/EmployeePhotoPicker.tsx";
 import {
+  EmployeeHierarchyCard,
+  type HierarchyPayload,
+} from "../components/organization/HierarchyExplorer.tsx";
+import { DynamicOrgUnitSelect } from "../components/organization/DynamicOrgUnitSelect.tsx";
+import {
   Avatar,
   Drawer,
   EmptyState,
@@ -68,6 +73,8 @@ interface EmployeeRow {
   employmentType: string;
   employmentStatus: string;
   dateOfJoining: string;
+  orgUnitId?: number | null;
+  orgPathText?: string | null;
 }
 
 export const EmployeesPage: React.FC<{
@@ -113,6 +120,7 @@ export const EmployeesPage: React.FC<{
     dateOfJoining: new Date().toISOString().slice(0, 10),
     branchId: "",
     departmentId: "",
+    organizationalUnitId: null as number | null,
     designationId: "",
     reportingManagerId: "",
     employmentType: "full_time",
@@ -158,6 +166,7 @@ export const EmployeesPage: React.FC<{
       dateOfJoining: new Date().toISOString().slice(0, 10),
       branchId: "",
       departmentId: "",
+      organizationalUnitId: null,
       designationId: "",
       reportingManagerId: "",
       employmentType: "full_time",
@@ -174,6 +183,7 @@ export const EmployeesPage: React.FC<{
   };
 
   const [detail, setDetail] = useState<any>(null);
+  const [hierarchyData, setHierarchyData] = useState<HierarchyPayload | null>(null);
   const [detailTab, setDetailTab] = useState<
     "overview" | "personal" | "employment" | "attendance" | "leave" | "documents" | "history"
   >("overview");
@@ -287,6 +297,7 @@ export const EmployeesPage: React.FC<{
           dateOfJoining: data.employee.dateOfJoining,
           branchId: data.employee.branchId ? String(data.employee.branchId) : "",
           departmentId: data.employee.departmentId ? String(data.employee.departmentId) : "",
+          organizationalUnitId: data.employee.orgUnitId ?? null,
           designationId: data.employee.designationId ? String(data.employee.designationId) : "",
           reportingManagerId: data.employee.reportingManagerId
             ? String(data.employee.reportingManagerId)
@@ -305,8 +316,11 @@ export const EmployeesPage: React.FC<{
   useEffect(() => {
     if (selectedEmployeeId) {
       loadDetail(selectedEmployeeId);
+      apiFetch<HierarchyPayload>("/api/organization/hierarchy")
+        .then((res) => setHierarchyData(res))
+        .catch(() => setHierarchyData(null));
     }
-  }, [loadDetail, selectedEmployeeId]);
+  }, [apiFetch, loadDetail, selectedEmployeeId]);
 
   const validateCreateForm = (): boolean => {
     const errors: Record<string, string> = {};
@@ -373,7 +387,11 @@ export const EmployeesPage: React.FC<{
         ).toUpperCase();
         const res = await apiFetch<{ department: any }>("/api/organization/departments", {
           method: "POST",
-          body: JSON.stringify({ name, code: autoCode }),
+          body: JSON.stringify({
+            name,
+            code: autoCode,
+            branchId: form.branchId ? Number(form.branchId) : null,
+          }),
         });
         setMeta((prev: any) => ({ ...prev, departments: [...(prev.departments || []), res.department] }));
         setForm((prev) => ({ ...prev, departmentId: String(res.department.id) }));
@@ -388,7 +406,11 @@ export const EmployeesPage: React.FC<{
         }
         const res = await apiFetch<{ designation: any }>("/api/organization/designations", {
           method: "POST",
-          body: JSON.stringify({ title, level: newDesignation.level.trim() || "L3" }),
+          body: JSON.stringify({
+            title,
+            level: newDesignation.level.trim() || "L3",
+            departmentId: form.departmentId ? Number(form.departmentId) : null,
+          }),
         });
         setMeta((prev: any) => ({ ...prev, designations: [...(prev.designations || []), res.designation] }));
         setForm((prev) => ({ ...prev, designationId: String(res.designation.id) }));
@@ -431,6 +453,7 @@ export const EmployeesPage: React.FC<{
           avatarUrl: form.avatarUrl.trim() || null,
           branchId: form.branchId ? Number(form.branchId) : null,
           departmentId: form.departmentId ? Number(form.departmentId) : null,
+          organizationalUnitId: form.organizationalUnitId ?? null,
           designationId: form.designationId ? Number(form.designationId) : null,
           reportingManagerId: form.reportingManagerId ? Number(form.reportingManagerId) : null,
           ...(createLogin
@@ -472,6 +495,7 @@ export const EmployeesPage: React.FC<{
           avatarUrl: form.avatarUrl.trim() || null,
           branchId: form.branchId ? Number(form.branchId) : null,
           departmentId: form.departmentId ? Number(form.departmentId) : null,
+          organizationalUnitId: form.organizationalUnitId ?? null,
           designationId: form.designationId ? Number(form.designationId) : null,
           reportingManagerId: form.reportingManagerId ? Number(form.reportingManagerId) : null,
         }),
@@ -565,41 +589,29 @@ export const EmployeesPage: React.FC<{
     const emp = detail.employee;
     return (
       <div className="space-y-5">
-        {/* Warm Editorial Profile Header */}
-        <div className="bg-gradient-to-br from-[#FFFBF5] via-[#FFF7ED] to-white bg-editorial-dots border border-orange-200/90 border-l-4 border-l-orange-500 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4 shadow-[0_8px_24px_-12px_rgba(234,88,12,0.18)]">
+        {/* Clean Employee Profile Header */}
+        <div className="bg-surface border border-border-subtle rounded-xl px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <button
               type="button"
               onClick={() => onSelectEmployee(null)}
-              className="p-2 rounded-xl bg-white border border-orange-200 text-orange-700 hover:text-orange-900 hover:bg-orange-50 transition-colors shrink-0 shadow-xs"
-              aria-label="Back to directory"
+              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg bg-surface border border-border-subtle text-ink-muted hover:text-ink hover:bg-surface-subtle transition-colors shrink-0"
+              aria-label="Back to employees"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
-            <div className="p-0.5 rounded-2xl ring-2 ring-orange-300/70 bg-white">
-              <Avatar src={emp.avatarUrl} name={emp.fullName} size="lg" />
-            </div>
+            <Avatar src={emp.avatarUrl} name={emp.fullName} size="lg" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-xl font-bold text-ink truncate">{emp.fullName}</h1>
                 <StatusText status={emp.employmentStatus} />
               </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted mt-1">
-                <span className="font-mono font-semibold text-orange-700 bg-orange-100/80 px-2 py-0.5 rounded-md">
-                  {emp.employeeCode}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1 font-medium text-ink">
-                  <Briefcase className="w-3 h-3 text-orange-600" />
-                  {emp.designationTitle || "Member"}
-                </span>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-ink-muted mt-1">
+                <span>{emp.designationTitle || "Team Member"}</span>
                 <span aria-hidden="true">·</span>
                 <span>{emp.departmentName || "Unassigned"}</span>
                 <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1">
-                  <MapPin className="w-3 h-3 text-orange-500" />
-                  {emp.branchName || "HQ"}
-                </span>
+                <span>{emp.branchName || "Main Branch"}</span>
               </div>
             </div>
           </div>
@@ -608,7 +620,7 @@ export const EmployeesPage: React.FC<{
             <button
               type="button"
               onClick={() => setEditOpen(true)}
-              className="btn-shine px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-orange-600 to-amber-600 hover:brightness-110 rounded-xl shadow-[0_6px_16px_-4px_rgba(234,88,12,0.45),inset_0_1px_0_rgba(255,255,255,0.28)] hover:-translate-y-0.5 transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="px-4 py-2 text-sm font-medium text-white bg-primary hover:bg-primary-hover rounded-lg inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
             >
               Edit / Transfer Employee
             </button>
@@ -630,71 +642,87 @@ export const EmployeesPage: React.FC<{
         />
 
         {detailTab === "overview" && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <h2 className="text-sm font-semibold text-ink">Core Profile</h2>
-              <div className="divide-y divide-stone-100">
-                <div className="flex justify-between py-2">
-                  <span className="text-ink-muted inline-flex items-center gap-1.5">
-                    <Mail className="w-3.5 h-3.5 text-slate-400" /> Work Email
-                  </span>
-                  <span className="text-ink font-mono">{emp.email}</span>
-                </div>
-                <div className="flex justify-between py-2">
-                  <span className="text-ink-muted inline-flex items-center gap-1.5">
-                    <Phone className="w-3.5 h-3.5 text-slate-400" /> Phone
-                  </span>
-                  <span className="text-ink font-mono">{emp.phone || "—"}</span>
-                </div>
-                <div className="flex justify-between py-2">
-                  <span className="text-ink-muted">Reporting Manager</span>
-                  <span className="text-ink font-medium">
-                    {emp.reportingManager?.fullName || "Executive"}
-                  </span>
-                </div>
-                <div className="flex justify-between py-2">
-                  <span className="text-ink-muted">Date of Joining</span>
-                  <span className="text-ink font-mono tabular-nums">{emp.dateOfJoining}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <h2 className="text-sm font-semibold text-ink">Leave Balances</h2>
-              <div className="divide-y divide-stone-100">
-                {detail.leaveBalances.map((b: any) => {
-                  const avail =
-                    Number(b.allocated) +
-                    Number(b.carriedForward) -
-                    Number(b.used) -
-                    Number(b.pending);
-                  return (
-                    <div key={b.id} className="flex justify-between items-center py-2">
-                      <span className="text-ink-muted">{b.leaveTypeName}</span>
-                      <span className="font-semibold text-ink tabular-nums">
-                        {avail.toFixed(1)}{" "}
-                        <span className="text-slate-400 font-normal">/ {b.allocated} d</span>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <h2 className="text-sm font-semibold text-ink">Recent Attendance</h2>
-              <div className="divide-y divide-stone-100">
-                {detail.attendance.slice(0, 5).map((a: any) => (
-                  <div key={a.id} className="flex items-center justify-between py-2">
-                    <span className="font-mono text-ink-muted tabular-nums">{a.attendanceDate}</span>
-                    <StatusText status={a.status} />
-                    <span className="font-mono text-ink font-medium tabular-nums">
-                      {a.workingHours}h
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <h2 className="text-sm font-semibold text-ink">Core Profile</h2>
+                <div className="divide-y divide-stone-100">
+                  <div className="flex justify-between py-2">
+                    <span className="text-ink-muted inline-flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-slate-400" /> Work Email
+                    </span>
+                    <span className="text-ink font-mono">{emp.email}</span>
+                  </div>
+                  <div className="flex justify-between py-2">
+                    <span className="text-ink-muted inline-flex items-center gap-1.5">
+                      <Phone className="w-3.5 h-3.5 text-slate-400" /> Phone
+                    </span>
+                    <span className="text-ink font-mono">{emp.phone || "—"}</span>
+                  </div>
+                  <div className="flex justify-between py-2">
+                    <span className="text-ink-muted">Reporting Manager</span>
+                    <span className="text-ink font-medium">
+                      {emp.reportingManager?.fullName || "Executive"}
                     </span>
                   </div>
-                ))}
+                  <div className="flex justify-between py-2">
+                    <span className="text-ink-muted">Date of Joining</span>
+                    <span className="text-ink font-mono tabular-nums">{emp.dateOfJoining}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <h2 className="text-sm font-semibold text-ink">Leave Balances</h2>
+                <div className="divide-y divide-stone-100">
+                  {detail.leaveBalances.map((b: any) => {
+                    const avail =
+                      Number(b.allocated) +
+                      Number(b.carriedForward) -
+                      Number(b.used) -
+                      Number(b.pending);
+                    return (
+                      <div key={b.id} className="flex justify-between items-center py-2">
+                        <span className="text-ink-muted">{b.leaveTypeName}</span>
+                        <span className="font-semibold text-ink tabular-nums">
+                          {avail.toFixed(1)}{" "}
+                          <span className="text-slate-400 font-normal">/ {b.allocated} d</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="bg-surface border border-border-subtle rounded-xl p-5 space-y-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <h2 className="text-sm font-semibold text-ink">Recent Attendance</h2>
+                <div className="divide-y divide-stone-100">
+                  {detail.attendance.slice(0, 5).map((a: any) => (
+                    <div key={a.id} className="flex items-center justify-between py-2">
+                      <span className="font-mono text-ink-muted tabular-nums">{a.attendanceDate}</span>
+                      <StatusText status={a.status} />
+                      <span className="font-mono text-ink font-medium tabular-nums">
+                        {a.workingHours}h
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
+
+            {hierarchyData && (() => {
+              const hierarchyEmp = hierarchyData.allEmployees.find((e) => e.id === emp.id);
+              if (!hierarchyEmp) return null;
+              return (
+                <EmployeeHierarchyCard
+                  employee={hierarchyEmp}
+                  allEmployees={hierarchyData.allEmployees}
+                  organizationName={hierarchyData.organization.name}
+                  isCurrentUser={authUser?.employeeId === emp.id}
+                  onSelectEmployee={(target) => onSelectEmployee(target.id)}
+                />
+              );
+            })()}
           </div>
         )}
 
@@ -1100,7 +1128,9 @@ export const EmployeesPage: React.FC<{
                 <label className="block text-xs font-medium text-slate-700 mb-1">Branch</label>
                 <select
                   value={form.branchId}
-                  onChange={(e) => setForm({ ...form, branchId: e.target.value })}
+                  onChange={(e) =>
+                    setForm({ ...form, branchId: e.target.value, departmentId: "", designationId: "" })
+                  }
                   className={inputClass}
                 >
                   <option value="">Select branch</option>
@@ -1115,15 +1145,17 @@ export const EmployeesPage: React.FC<{
                 <label className="block text-xs font-medium text-slate-700 mb-1">Department</label>
                 <select
                   value={form.departmentId}
-                  onChange={(e) => setForm({ ...form, departmentId: e.target.value })}
+                  onChange={(e) => setForm({ ...form, departmentId: e.target.value, designationId: "" })}
                   className={inputClass}
                 >
                   <option value="">Select department</option>
-                  {meta.departments.map((d: any) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
+                  {meta.departments
+                    .filter((d: any) => !form.branchId || d.branchId === null || String(d.branchId) === form.branchId)
+                    .map((d: any) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
                 </select>
               </div>
             </div>
@@ -1136,11 +1168,13 @@ export const EmployeesPage: React.FC<{
                   className={inputClass}
                 >
                   <option value="">Select designation</option>
-                  {meta.designations.map((d: any) => (
-                    <option key={d.id} value={d.id}>
-                      {d.title}
-                    </option>
-                  ))}
+                  {meta.designations
+                    .filter((d: any) => !form.departmentId || d.departmentId === null || String(d.departmentId) === form.departmentId)
+                    .map((d: any) => (
+                      <option key={d.id} value={d.id}>
+                        {d.title}
+                      </option>
+                    ))}
                 </select>
               </div>
               <div>
@@ -1163,6 +1197,11 @@ export const EmployeesPage: React.FC<{
                 </select>
               </div>
             </div>
+            <DynamicOrgUnitSelect
+              labelPrefix="Organizational Unit (Dynamic Hierarchy)"
+              value={form.organizationalUnitId}
+              onChange={(unitId) => setForm((prev) => ({ ...prev, organizationalUnitId: unitId }))}
+            />
             <div className="pt-2 flex justify-end gap-2">
               <button type="button" onClick={() => setEditOpen(false)} className={secondaryBtnClass}>
                 Cancel
@@ -1177,34 +1216,26 @@ export const EmployeesPage: React.FC<{
     );
   }
 
-  // DIRECTORY LIST VIEW — Warm Editorial People Directory
+  // Clean Employees List Header
   return (
     <div className="space-y-4">
-      <div className="bg-gradient-to-br from-[#FFFBF5] via-[#FFF7ED] to-white bg-editorial-dots border border-orange-200/90 border-l-4 border-l-orange-500 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4 shadow-[0_8px_24px_-12px_rgba(234,88,12,0.16)]">
+      <div className="bg-surface border border-border-subtle rounded-xl px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-orange-100 text-orange-800 text-[10px] font-bold uppercase tracking-wider">
-            People Records
-          </span>
-          <h1 className="text-2xl font-bold text-ink tracking-tight mt-1.5">Employee Directory</h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-ink-muted tabular-nums">
-            <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200/80 font-semibold text-orange-700">
-              {pagination.total} people
-            </span>
-            <span>across</span>
-            <span className="px-2 py-0.5 rounded-md bg-white border border-stone-200 font-semibold text-ink">
-              {meta.departments.length} departments
-            </span>
-          </div>
+          <h1 className="text-2xl font-bold text-ink tracking-tight">Employees</h1>
+          <p className="mt-1 text-sm text-ink-muted tabular-nums">
+            {pagination.total} {pagination.total === 1 ? "person" : "people"} across{" "}
+            {meta.departments.length} department{meta.departments.length === 1 ? "" : "s"}
+          </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           {hasPermission("employees", "export") && (
             <button
               type="button"
               onClick={handleExportCsv}
-              className="px-3.5 py-2 text-xs font-medium text-ink bg-white border border-orange-200 hover:bg-orange-50 rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-2xs"
+              className="px-4 py-2 text-sm font-medium text-ink bg-surface border border-border-subtle hover:bg-surface-subtle rounded-lg inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
             >
-              <Download className="w-3.5 h-3.5 text-orange-600" />
-              Export CSV
+              <Download className="w-4 h-4 text-ink-muted" aria-hidden="true" />
+              Download CSV
             </button>
           )}
           {hasPermission("employees", "create") && (
@@ -1461,7 +1492,9 @@ export const EmployeesPage: React.FC<{
                       </td>
                       <td className="py-3.5 px-4">
                         <p className="font-medium text-ink">{emp.designationTitle}</p>
-                        <p className="text-xs text-ink-muted">{emp.departmentName}</p>
+                        <p className="text-xs text-ink-muted">
+                          {emp.orgPathText || emp.departmentName}
+                        </p>
                       </td>
                       <td className="py-3.5 px-4 text-ink-muted">{emp.branchName}</td>
                       <td className="py-3.5 px-4 text-ink-muted">{emp.reportingManagerName}</td>
@@ -1674,7 +1707,7 @@ export const EmployeesPage: React.FC<{
                       setInlineMasterError(null);
                       return;
                     }
-                    setForm({ ...form, branchId: e.target.value });
+                    setForm({ ...form, branchId: e.target.value, departmentId: "", designationId: "" });
                   }}
                   className={inputClass}
                 >
@@ -1699,16 +1732,18 @@ export const EmployeesPage: React.FC<{
                       setInlineMasterError(null);
                       return;
                     }
-                    setForm({ ...form, departmentId: e.target.value });
+                    setForm({ ...form, departmentId: e.target.value, designationId: "" });
                   }}
                   className={inputClass}
                 >
                   <option value="">Select department</option>
-                  {meta.departments.map((d: any) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
+                  {meta.departments
+                    .filter((d: any) => !form.branchId || d.branchId === null || String(d.branchId) === form.branchId)
+                    .map((d: any) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
                   {canCreateOrgMaster && <option value="__add_new__">+ Add New Department</option>}
                 </select>
               </div>
@@ -1835,14 +1870,22 @@ export const EmployeesPage: React.FC<{
                 className={inputClass}
               >
                 <option value="">Select designation</option>
-                {meta.designations.map((d: any) => (
-                  <option key={d.id} value={d.id}>
-                    {d.title}
-                  </option>
-                ))}
+                {meta.designations
+                  .filter((d: any) => !form.departmentId || d.departmentId === null || String(d.departmentId) === form.departmentId)
+                  .map((d: any) => (
+                    <option key={d.id} value={d.id}>
+                      {d.title}
+                    </option>
+                  ))}
                 {canCreateOrgMaster && <option value="__add_new__">+ Add New Designation</option>}
               </select>
             </div>
+
+            <DynamicOrgUnitSelect
+              labelPrefix="Organizational Unit (Dynamic Hierarchy)"
+              value={form.organizationalUnitId}
+              onChange={(unitId) => setForm((prev) => ({ ...prev, organizationalUnitId: unitId }))}
+            />
 
             {inlineMaster === "designation" && (
               <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3 space-y-2.5">

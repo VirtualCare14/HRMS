@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Edit3,
+  ExternalLink,
   Eye,
   KeyRound,
   PauseCircle,
@@ -58,8 +59,9 @@ interface OrgRecord {
 
 export const PlatformOrganizationsPage: React.FC<{
   onNotify: (msg: string, tone?: "ok" | "err") => void;
-}> = ({ onNotify }) => {
-  const { apiFetch, user } = useAuth();
+  onOpenOrganization?: (tenantId: number) => void;
+}> = ({ onNotify, onOpenOrganization }) => {
+  const { apiFetch, user, setActiveTenantOverride } = useAuth();
   const [organizations, setOrganizations] = useState<OrgRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -68,8 +70,6 @@ export const PlatformOrganizationsPage: React.FC<{
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState({
     name: "",
-    workspaceCode: "",
-    subdomain: "",
     email: "",
     phone: "",
     country: "",
@@ -150,8 +150,6 @@ export const PlatformOrganizationsPage: React.FC<{
       setCreateOpen(false);
       setCreateForm({
         name: "",
-        workspaceCode: "",
-        subdomain: "",
         email: "",
         phone: "",
         country: "",
@@ -349,6 +347,22 @@ export const PlatformOrganizationsPage: React.FC<{
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
+                          onClick={() => {
+                            if (onOpenOrganization) {
+                              onOpenOrganization(org.id);
+                            } else {
+                              setActiveTenantOverride(org.id);
+                            }
+                            onNotify(`Entered ${org.name} workspace`);
+                          }}
+                          title="Open & Manage Organisation"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-primary bg-orange-50 hover:bg-orange-100 border border-orange-200/80 transition-colors"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Access</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => openDetails(org.id)}
                           title="View Details"
                           className="p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-surface-subtle"
@@ -426,36 +440,6 @@ export const PlatformOrganizationsPage: React.FC<{
               placeholder="Acme Global Solutions Pvt. Ltd."
               className={inputClass}
             />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Workspace Code
-              </label>
-              <input
-                type="text"
-                required
-                value={createForm.workspaceCode}
-                onChange={(e) =>
-                  setCreateForm({ ...createForm, workspaceCode: e.target.value.toUpperCase() })
-                }
-                placeholder="ACME"
-                className={`${inputClass} font-mono`}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Subdomain</label>
-              <input
-                type="text"
-                required
-                value={createForm.subdomain}
-                onChange={(e) =>
-                  setCreateForm({ ...createForm, subdomain: e.target.value.toLowerCase() })
-                }
-                placeholder="acme"
-                className={`${inputClass} font-mono`}
-              />
-            </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -760,16 +744,13 @@ export const PlatformOrganizationsPage: React.FC<{
               <span>{credentialsModal.title}</span>
             </div>
             <p className="text-xs text-ink-muted">
-              Copy and share these credentials securely. The temporary password is shown{" "}
-              <strong>only once</strong> and will not be displayed again.
+              Copy and share these login credentials securely. The organisation admin signs in
+              directly with this <strong>email &amp; password</strong> (no workspace code needed).
+              The temporary password is shown <strong>only once</strong>.
             </p>
             <div className="p-3.5 rounded-xl bg-surface-subtle border border-border-subtle space-y-2 text-xs font-mono">
               <div>
-                <span className="text-ink-muted">Workspace Code: </span>
-                <span className="text-ink font-semibold">{credentialsModal.workspaceCode}</span>
-              </div>
-              <div>
-                <span className="text-ink-muted">Admin Email: </span>
+                <span className="text-ink-muted">Login Email: </span>
                 <span className="text-ink font-semibold">{credentialsModal.adminEmail}</span>
               </div>
               <div>
@@ -784,7 +765,7 @@ export const PlatformOrganizationsPage: React.FC<{
                 type="button"
                 onClick={() => {
                   navigator.clipboard?.writeText(
-                    `Workspace: ${credentialsModal.workspaceCode}\nEmail: ${credentialsModal.adminEmail}\nTemporary Password: ${credentialsModal.temporaryPassword}`
+                    `Email: ${credentialsModal.adminEmail}\nTemporary Password: ${credentialsModal.temporaryPassword}`
                   );
                   setCopied(true);
                   setTimeout(() => setCopied(false), 2000);

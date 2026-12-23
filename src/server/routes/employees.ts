@@ -16,6 +16,7 @@ import {
   leaveBalances,
   leaveRequests,
   leaveTypes,
+  orgUnits,
   platformAdmins,
   roles,
   users,
@@ -29,8 +30,16 @@ import {
   requireAuth,
   requirePermission,
   resolveAccessScope,
+  resolveAllowedBranchIds,
 } from "../middleware/auth.ts";
 import { recordAuditLog } from "../services/realtime.ts";
+import { csvCell, parsePositiveInt } from "../services/domainLogic.ts";
+import {
+  assignEmployeeToOrgUnit,
+  buildUnitPath,
+  getTenantHierarchyBundle,
+  getUnitDescendantIds,
+} from "../services/orgHierarchy.ts";
 
 const router = Router();
 router.use(requireAuth);
@@ -206,17 +215,17 @@ async function resolveProvisionRole(
 }
 
 async function checkDuplicateUserEmail(
-  tid: number,
+  _tid: number,
   cleanEmail: string,
 ): Promise<{ status: number; error: string } | null> {
   const [dupUser] = await db
     .select({ id: users.id })
     .from(users)
-    .where(and(eq(users.tenantId, tid), sql`LOWER(TRIM(${users.email})) = ${cleanEmail}`))
+    .where(sql`LOWER(TRIM(${users.email})) = ${cleanEmail}`)
     .limit(1);
 
   if (dupUser) {
-    return { status: 409, error: "A user account with this email already exists in this organization" };
+    return { status: 409, error: "A user account with this email already exists." };
   }
   return null;
 }
@@ -234,7 +243,9 @@ function canManageEmployeeAccounts(auth: NonNullable<AuthRequest["auth"]>): bool
 router.get("/", requirePermission("employees", "read"), async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
-    const managerScoped = !isTenantWideScope(req.auth!);
+    const isBranchMgr = req.auth!.isBranchScoped;
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    const managerScoped = !isTenantWideScope(req.auth!) && !isBranchMgr;
     if (managerScoped && !req.auth!.employeeId) {
       const [deptList, branchList, desigList] = await Promise.all([
         db.select().from(departments).where(eq(departments.tenantId, tid)),
@@ -256,6 +267,7 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
     const search = String(req.query.search || "").trim();
     const departmentId = req.query.departmentId ? Number(req.query.departmentId) : null;
     const branchId = req.query.branchId ? Number(req.query.branchId) : null;
+    const orgUnitId = req.query.orgUnitId ? parsePositiveInt(req.query.orgUnitId) : null;
     const status = req.query.status ? String(req.query.status) : null;
     const employmentType = req.query.employmentType ? String(req.query.employmentType) : null;
     const sortBy = String(req.query.sortBy || "employeeCode");
@@ -264,11 +276,43 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
     const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize || 10)));
 
     const conditions = [eq(employees.tenantId, tid)];
+    if (allowedBranchIds !== null) {
+      if (allowedBranchIds.length === 0) {
+        const [deptList, branchList, desigList] = await Promise.all([
+          db.select().from(departments).where(eq(departments.tenantId, tid)),
+          db.select().from(branches).where(eq(branches.tenantId, tid)),
+          db.select().from(designations).where(eq(designations.tenantId, tid)),
+        ]);
+        return res.json({
+          employees: [],
+          pagination: { page: 1, pageSize, total: 0, totalPages: 1 },
+          meta: { departments: deptList, branches: [], designations: desigList, managers: [] },
+        });
+      }
+      conditions.push(inArray(employees.branchId, allowedBranchIds));
+    }
     if (managerScoped && req.auth!.employeeId) {
       conditions.push(eq(employees.reportingManagerId, req.auth!.employeeId));
     }
+    const hierarchyBundle = await getTenantHierarchyBundle(tid);
+    if (orgUnitId) {
+      const targetSubtree = getUnitDescendantIds(orgUnitId, hierarchyBundle.units);
+      const matchingEmpIds = hierarchyBundle.assignments
+        .filter((a) => targetSubtree.has(a.organizationalUnitId))
+        .map((a) => a.employeeId);
+      if (matchingEmpIds.length === 0) {
+        return res.json({
+          employees: [],
+          pagination: { page: 1, pageSize, total: 0, totalPages: 1 },
+          meta: { departments: [], branches: [], designations: [], managers: [], orgLevels: hierarchyBundle.levels },
+        });
+      }
+      conditions.push(inArray(employees.id, matchingEmpIds));
+    }
     if (departmentId) conditions.push(eq(employees.departmentId, departmentId));
-    if (branchId) conditions.push(eq(employees.branchId, branchId));
+    if (branchId && (allowedBranchIds === null || allowedBranchIds.includes(branchId))) {
+      conditions.push(eq(employees.branchId, branchId));
+    }
     if (status && status !== "all") conditions.push(eq(employees.employmentStatus, status));
     if (employmentType && employmentType !== "all") {
       conditions.push(eq(employees.employmentType, employmentType));
@@ -322,13 +366,36 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
     const desigMap = Object.fromEntries(desigList.map((d) => [d.id, d.title]));
     const mgrMap = Object.fromEntries(allEmps.map((e) => [e.id, e.fullName]));
 
-    const enriched = rows.map((emp) => ({
-      ...emp,
-      departmentName: emp.departmentId ? deptMap[emp.departmentId] || "Unassigned" : "Unassigned",
-      branchName: emp.branchId ? branchMap[emp.branchId] || "Unassigned" : "Unassigned",
-      designationTitle: emp.designationId ? desigMap[emp.designationId] || "Member" : "Member",
-      reportingManagerName: emp.reportingManagerId ? mgrMap[emp.reportingManagerId] || "—" : "—",
-    }));
+    const enriched = rows.map((emp) => {
+      const assign = hierarchyBundle.activeAssignmentByEmp.get(emp.id) ?? null;
+      const orgPath = assign
+        ? buildUnitPath(assign.organizationalUnitId, hierarchyBundle.unitMap, hierarchyBundle.levelMap)
+        : [];
+      return {
+        ...emp,
+        departmentName: emp.departmentId ? deptMap[emp.departmentId] || "Unassigned" : "Unassigned",
+        branchName: emp.branchId ? branchMap[emp.branchId] || "Unassigned" : "Unassigned",
+        designationTitle: emp.designationId ? desigMap[emp.designationId] || "Member" : "Member",
+        reportingManagerName: emp.reportingManagerId ? mgrMap[emp.reportingManagerId] || "—" : "—",
+        orgUnitId: assign?.organizationalUnitId ?? null,
+        orgPath,
+        orgPathText: orgPath.map((p) => p.unitName).join(" / ") || null,
+      };
+    });
+
+    const visibleBranchMeta =
+      allowedBranchIds === null
+        ? branchList
+        : branchList.filter((b) => allowedBranchIds.includes(b.id));
+    const visibleDeptMeta =
+      allowedBranchIds === null
+        ? deptList
+        : deptList.filter((d) => d.branchId === null || allowedBranchIds.includes(d.branchId));
+    const visibleDeptMetaIds = new Set(visibleDeptMeta.map((d) => d.id));
+    const visibleDesigMeta =
+      allowedBranchIds === null
+        ? desigList
+        : desigList.filter((d) => d.departmentId === null || visibleDeptMetaIds.has(d.departmentId));
 
     res.json({
       employees: enriched,
@@ -339,9 +406,10 @@ router.get("/", requirePermission("employees", "read"), async (req: AuthRequest,
         totalPages: Math.max(1, Math.ceil(total / pageSize)),
       },
       meta: {
-        departments: deptList,
-        branches: branchList,
-        designations: desigList,
+        departments: visibleDeptMeta,
+        branches: visibleBranchMeta,
+        designations: visibleDesigMeta,
+        orgLevels: hierarchyBundle.levels,
         managers: managerScoped
           ? allEmps.filter((e) => e.id === req.auth!.employeeId)
           : allEmps,
@@ -399,16 +467,16 @@ router.get("/export", requirePermission("employees", "export"), async (req: Auth
       header.join(","),
       ...rows.map((r) =>
         [
-          r.employeeCode,
-          `"${r.fullName.replace(/"/g, '""')}"`,
-          r.email,
-          r.phone || "",
-          `"${(r.departmentId && deptMap[r.departmentId]) || ""}"`,
-          `"${(r.designationId && desigMap[r.designationId]) || ""}"`,
-          `"${(r.branchId && branchMap[r.branchId]) || ""}"`,
-          r.employmentType,
-          r.employmentStatus,
-          r.dateOfJoining,
+          csvCell(r.employeeCode),
+          csvCell(r.fullName),
+          csvCell(r.email),
+          csvCell(r.phone || ""),
+          csvCell((r.departmentId && deptMap[r.departmentId]) || ""),
+          csvCell((r.designationId && desigMap[r.designationId]) || ""),
+          csvCell((r.branchId && branchMap[r.branchId]) || ""),
+          csvCell(r.employmentType),
+          csvCell(r.employmentStatus),
+          csvCell(r.dateOfJoining),
         ].join(",")
       ),
     ];
@@ -422,11 +490,176 @@ router.get("/export", requirePermission("employees", "export"), async (req: Auth
   }
 });
 
+// P1: Detect potential duplicate employee records (matching email or employee code)
+router.get("/duplicates", requirePermission("employees", "read"), async (req: AuthRequest, res) => {
+  try {
+    if (!isTenantWideScope(req.auth!)) {
+      return res.status(403).json({ error: "Forbidden: Tenant-wide employee read access required." });
+    }
+    const tid = req.auth!.tenantId;
+    const rows = await db
+      .select({
+        id: employees.id,
+        employeeCode: employees.employeeCode,
+        fullName: employees.fullName,
+        email: employees.email,
+        phone: employees.phone,
+        employmentStatus: employees.employmentStatus,
+      })
+      .from(employees)
+      .where(eq(employees.tenantId, tid))
+      .orderBy(asc(employees.id));
+
+    const byEmail = new Map<string, typeof rows>();
+    const byPhone = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const em = r.email.trim().toLowerCase();
+      if (em) {
+        const list = byEmail.get(em) ?? [];
+        list.push(r);
+        byEmail.set(em, list);
+      }
+      const ph = (r.phone || "").replace(/\D+/g, "");
+      if (ph.length >= 7) {
+        const list = byPhone.get(ph) ?? [];
+        list.push(r);
+        byPhone.set(ph, list);
+      }
+    }
+
+    const emailDuplicates = Array.from(byEmail.entries())
+      .filter(([, list]) => list.length > 1)
+      .map(([value, records]) => ({ field: "email", value, records }));
+    const phoneDuplicates = Array.from(byPhone.entries())
+      .filter(([, list]) => list.length > 1)
+      .map(([value, records]) => ({ field: "phone", value, records }));
+
+    res.json({ duplicates: [...emailDuplicates, ...phoneDuplicates] });
+  } catch (err) {
+    console.error("Duplicate detection failed:", err);
+    res.status(500).json({ error: "Failed to check duplicate employees" });
+  }
+});
+
+// P1: Preview bulk CSV import with row-level validation & duplicate flagging
+router.post("/bulk-import/preview", requirePermission("employees", "create"), async (req: AuthRequest, res) => {
+  try {
+    const rawRows: unknown[] | null = Array.isArray(req.body?.rows) ? req.body.rows : null;
+    if (!rawRows || rawRows.length === 0) {
+      return res.status(400).json({ error: "Provide at least one row to preview." });
+    }
+    if (rawRows.length > 500) {
+      return res.status(400).json({ error: "Maximum 500 rows can be previewed at once." });
+    }
+
+    const tid = req.auth!.tenantId;
+    const existing = await db
+      .select({ email: employees.email, employeeCode: employees.employeeCode })
+      .from(employees)
+      .where(eq(employees.tenantId, tid));
+
+    const existingEmails = new Set(existing.map((e) => e.email.trim().toLowerCase()));
+    const existingCodes = new Set(existing.map((e) => e.employeeCode.trim().toUpperCase()));
+    const seenEmails = new Set<string>();
+    const seenCodes = new Set<string>();
+
+    const rowSchema = z.object({
+      employeeCode: z.string().trim().min(2, "Employee code must be at least 2 characters."),
+      fullName: z.string().trim().min(2, "Full name must be at least 2 characters."),
+      email: z.string().trim().max(254).email("Invalid email address."),
+      phone: z.string().trim().optional(),
+      dateOfJoining: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD date format.").optional(),
+      employmentType: z.enum(["full_time", "part_time", "contract", "intern"]).optional(),
+    });
+
+    interface PreviewRow {
+      rowIndex: number;
+      valid: boolean;
+      isDuplicate: boolean;
+      errors: string[];
+      warnings: string[];
+      normalized: {
+        employeeCode: string;
+        fullName: string;
+        email: string;
+        phone: string;
+        dateOfJoining: string;
+        employmentType: "full_time" | "part_time" | "contract" | "intern";
+      } | null;
+    }
+
+    const preview: PreviewRow[] = rawRows.map((row: unknown, index: number) => {
+      const parsed = rowSchema.safeParse(row);
+      if (!parsed.success) {
+        return {
+          rowIndex: index + 1,
+          valid: false,
+          isDuplicate: false,
+          errors: parsed.error.issues.map((i) => i.message),
+          warnings: [],
+          normalized: null,
+        };
+      }
+      const code = parsed.data.employeeCode.toUpperCase();
+      const email = parsed.data.email.toLowerCase();
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      let isDuplicate = false;
+
+      if (existingCodes.has(code) || seenCodes.has(code)) {
+        errors.push(`Duplicate employee code: ${code}`);
+        isDuplicate = true;
+      }
+      if (existingEmails.has(email) || seenEmails.has(email)) {
+        errors.push(`Duplicate email address: ${email}`);
+        isDuplicate = true;
+      }
+      if (!parsed.data.dateOfJoining) {
+        warnings.push("Date of joining missing; today's date will be used.");
+      }
+      seenCodes.add(code);
+      seenEmails.add(email);
+
+      return {
+        rowIndex: index + 1,
+        valid: errors.length === 0,
+        isDuplicate,
+        errors,
+        warnings,
+        normalized: {
+          employeeCode: code,
+          fullName: parsed.data.fullName,
+          email,
+          phone: parsed.data.phone || "",
+          dateOfJoining: parsed.data.dateOfJoining || new Date().toISOString().slice(0, 10),
+          employmentType: parsed.data.employmentType || "full_time",
+        },
+      };
+    });
+
+    const validCount = preview.filter((r) => r.valid).length;
+    const duplicateCount = preview.filter((r) => r.isDuplicate).length;
+    res.json({
+      totalRows: preview.length,
+      validCount,
+      duplicateCount,
+      invalidCount: preview.length - validCount,
+      rows: preview,
+    });
+  } catch (err) {
+    console.error("Bulk import preview failed:", err);
+    res.status(500).json({ error: "Failed to preview import rows" });
+  }
+});
+
 // Single employee detail (profile, employment, attendance, leave, documents, history)
 router.get("/:id", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
-    const empId = Number(req.params.id);
+    const empId = parsePositiveInt(req.params.id);
+    if (!empId) {
+      return res.status(400).json({ error: "Invalid employee ID." });
+    }
 
     // Allow employees to view their own record via ESS even without directory permission
     if (
@@ -520,12 +753,21 @@ router.get("/:id", async (req: AuthRequest, res) => {
     const desigMap = Object.fromEntries(desigList.map((d) => [d.id, d.title]));
     const leaveTypeMap = Object.fromEntries(types.map((t) => [t.id, t]));
 
+    const hierarchyBundle = await getTenantHierarchyBundle(tid);
+    const activeOrgAssign = hierarchyBundle.activeAssignmentByEmp.get(emp.id) ?? null;
+    const orgPath = activeOrgAssign
+      ? buildUnitPath(activeOrgAssign.organizationalUnitId, hierarchyBundle.unitMap, hierarchyBundle.levelMap)
+      : [];
+
     res.json({
       employee: {
         ...emp,
         departmentName: emp.departmentId ? deptMap[emp.departmentId] : null,
         branchName: emp.branchId ? branchMap[emp.branchId] : null,
         designationTitle: emp.designationId ? desigMap[emp.designationId] : null,
+        orgUnitId: activeOrgAssign?.organizationalUnitId ?? null,
+        orgPath,
+        orgPathText: orgPath.map((p) => p.unitName).join(" / ") || null,
         reportingManager: manager,
       },
       documents: docs,
@@ -576,6 +818,7 @@ const createEmployeeSchema = z.object({
   dateOfJoining: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   branchId: z.number().int().positive().nullable().optional(),
   departmentId: z.number().int().positive().nullable().optional(),
+  organizationalUnitId: z.number().int().positive().nullable().optional(),
   designationId: z.number().int().positive().nullable().optional(),
   reportingManagerId: z.number().int().positive().nullable().optional(),
   employmentType: z.enum(["full_time", "part_time", "contract", "intern"]).default("full_time"),
@@ -592,8 +835,38 @@ router.post("/", requirePermission("employees", "create"), async (req: AuthReque
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid employee fields" });
     }
     const tid = req.auth!.tenantId;
-    const { createLogin, roleId: requestedRoleId, ...employeeFields } = parsed.data;
+    const {
+      createLogin,
+      roleId: requestedRoleId,
+      organizationalUnitId: requestedOrgUnitId,
+      ...employeeFields
+    } = parsed.data;
     const cleanEmail = employeeFields.email.trim().toLowerCase();
+
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    if (req.auth!.isBranchScoped) {
+      const targetBranchId = employeeFields.branchId ?? req.auth!.activeBranchId ?? allowedBranchIds?.[0] ?? null;
+      if (!targetBranchId || !allowedBranchIds?.includes(targetBranchId)) {
+        return res.status(403).json({ error: "Forbidden: You can only add employees to your assigned branch(es)." });
+      }
+      employeeFields.branchId = targetBranchId;
+    } else if (!employeeFields.branchId && req.auth!.activeBranchId !== null) {
+      employeeFields.branchId = req.auth!.activeBranchId;
+    }
+
+    if (requestedOrgUnitId !== undefined && requestedOrgUnitId !== null) {
+      const [unit] = await db
+        .select()
+        .from(orgUnits)
+        .where(and(eq(orgUnits.id, requestedOrgUnitId), eq(orgUnits.tenantId, tid)))
+        .limit(1);
+      if (!unit) {
+        return res.status(400).json({ error: "Selected organizational unit does not belong to this organization" });
+      }
+      if (unit.status !== "active") {
+        return res.status(400).json({ error: "Cannot assign employee to an inactive organizational unit" });
+      }
+    }
 
     const refError = await validateTenantReferences(tid, employeeFields);
     if (refError) {
@@ -707,6 +980,31 @@ router.post("/", requirePermission("employees", "create"), async (req: AuthReque
 
       return { created, createdUser };
     });
+
+    if (requestedOrgUnitId !== undefined && requestedOrgUnitId !== null) {
+      await assignEmployeeToOrgUnit(tid, {
+        employeeId: result.created.id,
+        organizationalUnitId: requestedOrgUnitId,
+        effectiveDate: result.created.dateOfJoining,
+        assignedByUserId: req.auth!.userId,
+        remarks: "Initial assignment on employee creation",
+      });
+    } else if (result.created.departmentId) {
+      const [legacyUnit] = await db
+        .select({ id: orgUnits.id })
+        .from(orgUnits)
+        .where(and(eq(orgUnits.tenantId, tid), eq(orgUnits.legacyDepartmentId, result.created.departmentId)))
+        .limit(1);
+      if (legacyUnit) {
+        await assignEmployeeToOrgUnit(tid, {
+          employeeId: result.created.id,
+          organizationalUnitId: legacyUnit.id,
+          effectiveDate: result.created.dateOfJoining,
+          assignedByUserId: req.auth!.userId,
+          remarks: "Initial assignment synced from department",
+        });
+      }
+    }
 
     if (result.createdUser && tempPassword) {
       return res.status(201).json({
@@ -1117,7 +1415,10 @@ router.patch("/:id/account-status", requirePermission("employees", "update"), as
 router.put("/:id", requirePermission("employees", "update"), async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
-    const empId = Number(req.params.id);
+    const empId = parsePositiveInt(req.params.id);
+    if (!empId) {
+      return res.status(400).json({ error: "Invalid employee ID." });
+    }
 
     const [existing] = await db
       .select()
@@ -1149,28 +1450,30 @@ router.put("/:id", requirePermission("employees", "update"), async (req: AuthReq
       }
     }
 
+    const { organizationalUnitId: requestedOrgUnitId, ...employeePatch } = allowed.data;
+
+    if (requestedOrgUnitId !== undefined && requestedOrgUnitId !== null) {
+      const [unit] = await db
+        .select()
+        .from(orgUnits)
+        .where(and(eq(orgUnits.id, requestedOrgUnitId), eq(orgUnits.tenantId, tid)))
+        .limit(1);
+      if (!unit) {
+        return res.status(400).json({ error: "Selected organizational unit does not belong to this organization" });
+      }
+      if (unit.status !== "active") {
+        return res.status(400).json({ error: "Cannot assign employee to an inactive organizational unit" });
+      }
+    }
+
     const updatePayload = {
-      ...allowed.data,
+      ...employeePatch,
       ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
-      ...(allowed.data.avatarUrl !== undefined
-        ? { avatarUrl: allowed.data.avatarUrl ? allowed.data.avatarUrl : null }
+      ...(employeePatch.avatarUrl !== undefined
+        ? { avatarUrl: employeePatch.avatarUrl ? employeePatch.avatarUrl : null }
         : {}),
     };
 
-    const [updated] = await db
-      .update(employees)
-      .set(updatePayload)
-      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
-      .returning();
-
-    if (allowed.data.avatarUrl !== undefined && updated.userId) {
-      await db
-        .update(users)
-        .set({ avatarUrl: updated.avatarUrl })
-        .where(and(eq(users.id, updated.userId), eq(users.tenantId, tid)));
-    }
-
-    // Record lifecycle events when structural fields change
     const events: Array<{ eventType: string; description: string; prev: string; next: string }> = [];
     if (allowed.data.departmentId !== undefined && allowed.data.departmentId !== existing.departmentId) {
       events.push({
@@ -1213,32 +1516,76 @@ router.put("/:id", requirePermission("employees", "update"), async (req: AuthReq
       });
     }
 
-    if (events.length > 0) {
-      const today = new Date().toISOString().slice(0, 10);
-      await db.insert(employmentHistory).values(
-        events.map((ev) => ({
-          tenantId: tid,
-          employeeId: empId,
-          eventType: ev.eventType,
-          description: ev.description,
-          previousValue: ev.prev,
-          newValue: ev.next,
-          effectiveDate: today,
-          createdBy: req.auth!.userId,
-        }))
-      );
-    }
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(employees)
+        .set(updatePayload)
+        .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+        .returning();
 
-    await recordAuditLog({
-      tenantId: tid,
-      actorUserId: req.auth!.userId,
-      actorName: req.auth!.fullName,
-      action: "employee.updated",
-      resourceType: "employee",
-      resourceId: empId,
-      details: { fullName: updated.fullName, events: events.map((e) => e.eventType) },
-      ipAddress: req.ip,
+      if (allowed.data.avatarUrl !== undefined && row.userId) {
+        await tx
+          .update(users)
+          .set({ avatarUrl: row.avatarUrl })
+          .where(and(eq(users.id, row.userId), eq(users.tenantId, tid)));
+      }
+
+      if (events.length > 0) {
+        const today = new Date().toISOString().slice(0, 10);
+        await tx.insert(employmentHistory).values(
+          events.map((ev) => ({
+            tenantId: tid,
+            employeeId: empId,
+            eventType: ev.eventType,
+            description: ev.description,
+            previousValue: ev.prev,
+            newValue: ev.next,
+            effectiveDate: today,
+            createdBy: req.auth!.userId,
+          }))
+        );
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.updated",
+        resourceType: "employee",
+        resourceId: String(empId),
+        details: { fullName: row.fullName, events: events.map((e) => e.eventType) },
+        ipAddress: req.ip || null,
+      });
+
+      return row;
     });
+
+    if (requestedOrgUnitId !== undefined) {
+      await assignEmployeeToOrgUnit(tid, {
+        employeeId: empId,
+        organizationalUnitId: requestedOrgUnitId,
+        effectiveDate: new Date().toISOString().slice(0, 10),
+        assignedByUserId: req.auth!.userId,
+        remarks: "Updated from employee profile",
+      });
+    } else if (allowed.data.departmentId !== undefined && allowed.data.departmentId !== existing.departmentId) {
+      if (allowed.data.departmentId) {
+        const [legacyUnit] = await db
+          .select({ id: orgUnits.id })
+          .from(orgUnits)
+          .where(and(eq(orgUnits.tenantId, tid), eq(orgUnits.legacyDepartmentId, allowed.data.departmentId)))
+          .limit(1);
+        if (legacyUnit) {
+          await assignEmployeeToOrgUnit(tid, {
+            employeeId: empId,
+            organizationalUnitId: legacyUnit.id,
+            effectiveDate: new Date().toISOString().slice(0, 10),
+            assignedByUserId: req.auth!.userId,
+            remarks: "Synced from legacy department update",
+          });
+        }
+      }
+    }
 
     res.json({ employee: updated });
   } catch (err) {
@@ -1251,45 +1598,61 @@ router.put("/:id", requirePermission("employees", "update"), async (req: AuthReq
 router.post("/bulk-status", requirePermission("employees", "update"), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
-      employeeIds: z.array(z.number().int().positive()).min(1),
+      employeeIds: z.array(z.number().int().positive()).min(1).max(200),
       employmentStatus: z.enum(["active", "probation", "on_leave", "inactive"]),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid bulk update payload" });
     }
-    await db
-      .update(employees)
-      .set({ employmentStatus: parsed.data.employmentStatus })
-      .where(
-        and(
-          eq(employees.tenantId, req.auth!.tenantId),
-          inArray(employees.id, parsed.data.employeeIds)
-        )
-      );
-    res.json({ ok: true, count: parsed.data.employeeIds.length });
+    const tid = req.auth!.tenantId;
+    const uniqueIds = Array.from(new Set(parsed.data.employeeIds));
+
+    const updatedRows = await db.transaction(async (tx) => {
+      const rows = await tx
+        .update(employees)
+        .set({ employmentStatus: parsed.data.employmentStatus })
+        .where(and(eq(employees.tenantId, tid), inArray(employees.id, uniqueIds)))
+        .returning({ id: employees.id });
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.bulk_status_updated",
+        resourceType: "employee",
+        resourceId: `bulk:${rows.length}`,
+        details: { employmentStatus: parsed.data.employmentStatus, count: rows.length },
+        ipAddress: req.ip || null,
+      });
+
+      return rows;
+    });
+
+    res.json({ ok: true, count: updatedRows.length });
   } catch (err) {
     console.error("Bulk status update failed:", err);
     res.status(500).json({ error: "Bulk action failed" });
   }
 });
 
-// Bulk CSV Import
+// Bulk CSV Import (transactional + duplicate-safe + leave balance seeding)
 router.post("/bulk-import", requirePermission("employees", "create"), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       rows: z
         .array(
           z.object({
-            employeeCode: z.string().min(2),
-            fullName: z.string().min(2),
+            employeeCode: z.string().trim().min(2),
+            fullName: z.string().trim().min(2),
             email: z.string().trim().max(254).email(),
             phone: z.string().optional(),
-            dateOfJoining: z.string().default(new Date().toISOString().slice(0, 10)),
-            employmentType: z.string().default("full_time"),
+            dateOfJoining: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default(new Date().toISOString().slice(0, 10)),
+            employmentType: z.enum(["full_time", "part_time", "contract", "intern"]).default("full_time"),
           })
         )
-        .min(1),
+        .min(1)
+        .max(500),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1297,35 +1660,107 @@ router.post("/bulk-import", requirePermission("employees", "create"), async (req
     }
 
     const tid = req.auth!.tenantId;
-    const inserted = await db
-      .insert(employees)
-      .values(
-        parsed.data.rows.map((r) => ({
+    const { inserted, skippedCount } = await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ email: employees.email, employeeCode: employees.employeeCode })
+        .from(employees)
+        .where(eq(employees.tenantId, tid));
+
+      const existingEmails = new Set(existing.map((e) => e.email.trim().toLowerCase()));
+      const existingCodes = new Set(existing.map((e) => e.employeeCode.trim().toUpperCase()));
+      const toInsert: Array<{
+        tenantId: number;
+        employeeCode: string;
+        fullName: string;
+        email: string;
+        phone: string | null;
+        dateOfJoining: string;
+        employmentType: string;
+        employmentStatus: string;
+        isDemo: boolean;
+      }> = [];
+
+      let skipped = 0;
+      for (const r of parsed.data.rows) {
+        const code = r.employeeCode.trim().toUpperCase();
+        const email = r.email.trim().toLowerCase();
+        if (existingCodes.has(code) || existingEmails.has(email)) {
+          skipped += 1;
+          continue;
+        }
+        existingCodes.add(code);
+        existingEmails.add(email);
+        toInsert.push({
           tenantId: tid,
-          employeeCode: r.employeeCode.trim(),
+          employeeCode: code,
           fullName: r.fullName.trim(),
-          email: r.email.trim().toLowerCase(),
+          email,
           phone: r.phone || null,
           dateOfJoining: r.dateOfJoining,
-          employmentType: r.employmentType || "full_time",
+          employmentType: r.employmentType,
           employmentStatus: "active",
           isDemo: false,
-        }))
-      )
-      .onConflictDoNothing()
-      .returning();
+        });
+      }
 
-    res.status(201).json({ importedCount: inserted.length, employees: inserted });
+      const created =
+        toInsert.length > 0
+          ? await tx.insert(employees).values(toInsert).onConflictDoNothing().returning()
+          : [];
+
+      if (created.length > 0) {
+        const tenantLeaveTypes = await tx
+          .select()
+          .from(leaveTypes)
+          .where(eq(leaveTypes.tenantId, tid));
+        const year = new Date().getFullYear();
+        if (tenantLeaveTypes.length > 0) {
+          await tx.insert(leaveBalances).values(
+            created.flatMap((emp) =>
+              tenantLeaveTypes.map((lt) => ({
+                tenantId: tid,
+                employeeId: emp.id,
+                leaveTypeId: lt.id,
+                year,
+                allocated: lt.annualAllocation,
+                used: "0.0",
+                pending: "0.0",
+                carriedForward: "0.0",
+              }))
+            )
+          );
+        }
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId: tid,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "employee.bulk_imported",
+        resourceType: "employee",
+        resourceId: `import:${created.length}`,
+        details: { importedCount: created.length, skippedCount: skipped },
+        ipAddress: req.ip || null,
+      });
+
+      return { inserted: created, skippedCount: skipped };
+    });
+
+    res.status(201).json({ importedCount: inserted.length, skippedCount, employees: inserted });
   } catch (err) {
     console.error("Bulk import failed:", err);
     res.status(500).json({ error: "Bulk employee import failed" });
   }
 });
 
-// Upload document metadata
+// Upload document metadata (tenant-verified)
 router.post("/:id/documents", async (req: AuthRequest, res) => {
   try {
-    const empId = Number(req.params.id);
+    const empId = parsePositiveInt(req.params.id);
+    if (!empId) {
+      return res.status(400).json({ error: "Invalid employee ID." });
+    }
+    const tid = req.auth!.tenantId;
     if (
       req.auth!.employeeId !== empId &&
       !req.auth!.permissions?.employees?.update &&
@@ -1336,11 +1771,31 @@ router.post("/:id/documents", async (req: AuthRequest, res) => {
       return res.status(403).json({ error: "Forbidden" });
     }
 
+    const [targetEmp] = await db
+      .select({ id: employees.id, reportingManagerId: employees.reportingManagerId })
+      .from(employees)
+      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+      .limit(1);
+    if (!targetEmp) {
+      return res.status(404).json({ error: "Employee not found in this organization." });
+    }
+
+    const scope = resolveAccessScope(req.auth!);
+    if (
+      (scope === "manager_mss" || scope === "employee_ess") &&
+      targetEmp.id !== req.auth!.employeeId &&
+      !(scope === "manager_mss" && req.auth!.employeeId && targetEmp.reportingManagerId === req.auth!.employeeId)
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: You can only upload documents for yourself or your direct reports.",
+      });
+    }
+
     const schema = z.object({
       category: z.enum(["identity", "educational", "experience", "employment"]),
-      title: z.string().min(2),
-      fileName: z.string().min(2),
-      fileSize: z.string().default("180 KB"),
+      title: z.string().trim().min(2).max(160),
+      fileName: z.string().trim().min(2).max(200),
+      fileSize: z.string().max(40).default("180 KB"),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1350,7 +1805,7 @@ router.post("/:id/documents", async (req: AuthRequest, res) => {
     const [doc] = await db
       .insert(employeeDocuments)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         employeeId: empId,
         category: parsed.data.category,
         title: parsed.data.title,
@@ -1361,6 +1816,17 @@ router.post("/:id/documents", async (req: AuthRequest, res) => {
         uploadedBy: req.auth!.userId,
       })
       .returning();
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "employee.document_uploaded",
+      resourceType: "employee_document",
+      resourceId: doc.id,
+      details: { employeeId: empId, category: doc.category, fileName: doc.fileName },
+      ipAddress: req.ip,
+    });
 
     res.status(201).json({ document: doc });
   } catch (err) {

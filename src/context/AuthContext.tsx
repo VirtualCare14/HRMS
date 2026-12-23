@@ -31,6 +31,9 @@ export interface AuthUserContext {
   mustChangePassword?: boolean;
   permissions: Record<string, ModulePermission>;
   employeeId: number | null;
+  managedBranchIds?: number[];
+  activeBranchId?: number | null;
+  isBranchScoped?: boolean;
 }
 
 export interface TenantSummary {
@@ -38,7 +41,18 @@ export interface TenantSummary {
   name: string;
   workspaceCode: string;
   subdomain: string;
+  status?: string;
   isDemo?: boolean;
+}
+
+export interface BranchSummary {
+  id: number;
+  name: string;
+  code: string;
+  city: string;
+  country: string;
+  isHeadquarters: boolean;
+  managerUserId: number | null;
 }
 
 export interface NotificationItem {
@@ -54,15 +68,19 @@ export interface NotificationItem {
 interface AuthContextValue {
   user: AuthUserContext | null;
   availableTenants: TenantSummary[];
+  availableBranches: BranchSummary[];
   activeTenantOverride: number | null;
+  activeBranchOverride: number | null;
   loading: boolean;
   notifications: NotificationItem[];
   unreadCount: number;
   setActiveTenantOverride: (tenantId: number | null) => void;
+  setActiveBranchOverride: (branchId: number | null) => void;
+  refreshSessionContext: () => Promise<AuthUserContext | null>;
   getAccessToken: () => Promise<string | null>;
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
   loginWithCredentials: (params: {
-    loginMethod: "workspace_code" | "subdomain";
+    loginMethod?: "credentials" | "workspace_code" | "subdomain";
     workspaceCode?: string;
     subdomain?: string;
     identifier: string;
@@ -82,10 +100,17 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AuthUserContext | null>(null);
   const [availableTenants, setAvailableTenants] = useState<TenantSummary[]>([]);
-  const [activeTenantOverride, setActiveTenantOverride] = useState<number | null>(null);
+  const [availableBranches, setAvailableBranches] = useState<BranchSummary[]>([]);
+  const [activeTenantOverride, setActiveTenantOverrideState] = useState<number | null>(null);
+  const [activeBranchOverride, setActiveBranchOverride] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
+
+  const setActiveTenantOverride = useCallback((tenantId: number | null) => {
+    setActiveBranchOverride(null);
+    setActiveTenantOverrideState(tenantId);
+  }, []);
 
   // Tokens strictly held in memory (never localStorage)
   const tokenRef = useRef<string | null>(null);
@@ -115,38 +140,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (activeTenantOverride) {
         headers.set("x-tenant-id", String(activeTenantOverride));
       }
+      if (activeBranchOverride) {
+        headers.set("x-branch-id", String(activeBranchOverride));
+      }
 
-      let res = await fetch(url, {
-        ...options,
-        credentials: options.credentials ?? "include",
-        headers,
-      });
+      let res = await fetch(url, { ...options, headers });
 
       // Attempt refresh if JWT expired
-      if (res.status === 401 && authModeRef.current === "jwt") {
+      if (res.status === 401 && authModeRef.current === "jwt" && refreshTokenRef.current) {
         const refreshRes = await fetch("/api/auth/refresh", {
           method: "POST",
-          credentials: "include",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            refreshTokenRef.current ? { refreshToken: refreshTokenRef.current } : {}
-          ),
+          body: JSON.stringify({ refreshToken: refreshTokenRef.current }),
         });
         if (refreshRes.ok) {
           const data = (await refreshRes.json()) as { accessToken: string };
           tokenRef.current = data.accessToken;
           headers.set("Authorization", `Bearer ${data.accessToken}`);
-          res = await fetch(url, {
-            ...options,
-            credentials: options.credentials ?? "include",
-            headers,
-          });
-        } else {
-          localStorage.removeItem("stratahr_has_session");
-          authModeRef.current = null;
-          tokenRef.current = null;
-          refreshTokenRef.current = null;
-          setUser(null);
+          res = await fetch(url, { ...options, headers });
         }
       }
 
@@ -161,20 +172,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return (await res.json()) as T;
     },
-    [activeTenantOverride, getValidToken]
+    [activeTenantOverride, activeBranchOverride, getValidToken]
   );
 
-  const loadSessionContext = useCallback(async () => {
+  const loadSessionContext = useCallback(async (): Promise<AuthUserContext | null> => {
     try {
       const data = await apiFetch<{
         auth: AuthUserContext;
         availableTenants: TenantSummary[];
+        availableBranches?: BranchSummary[];
       }>("/api/auth/me");
       setUser(data.auth);
       setAvailableTenants(data.availableTenants || []);
+      setAvailableBranches(data.availableBranches || []);
+      return data.auth;
     } catch {
       setUser(null);
       setAvailableTenants([]);
+      setAvailableBranches([]);
+      return null;
     }
   }, [apiFetch]);
 
@@ -192,69 +208,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [apiFetch]);
 
-  // Restore JWT session via HttpOnly refresh cookie and listen to Firebase Auth state on mount
+  // Listen to Firebase Auth state (handles Google Sign-In persistence across reloads)
   useEffect(() => {
-    let cancelled = false;
-    let firebaseResolved = false;
-    let jwtRestoreDone = false;
-
-    const finishIfReady = () => {
-      if (!cancelled && firebaseResolved && jwtRestoreDone) {
-        setLoading(false);
-      }
-    };
-
-    const restoreJwtSession = async () => {
-      try {
-        if (localStorage.getItem("stratahr_has_session") === "1") {
-          const res = await fetch("/api/auth/refresh", {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { accessToken: string };
-            if (!cancelled && data.accessToken) {
-              authModeRef.current = "jwt";
-              tokenRef.current = data.accessToken;
-              await loadSessionContext();
-              await refreshNotifications();
-            }
-          } else {
-            localStorage.removeItem("stratahr_has_session");
-          }
-        }
-      } catch {
-        // Ignore transient network errors; user falls back to login screen
-      } finally {
-        jwtRestoreDone = true;
-        finishIfReady();
-      }
-    };
-
-    void restoreJwtSession();
-
     const unsub = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       if (fbUser && authModeRef.current !== "jwt") {
         authModeRef.current = "firebase";
         tokenRef.current = await fbUser.getIdToken();
         await loadSessionContext();
       }
-      firebaseResolved = true;
-      finishIfReady();
+      setLoading(false);
     });
-
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, [loadSessionContext, refreshNotifications]);
+    return () => unsub();
+  }, [loadSessionContext]);
 
   // Reload session & notifications when Super Admin switches tenant
   useEffect(() => {
     if (tokenRef.current || firebaseAuth.currentUser) {
-      loadSessionContext().then(() => refreshNotifications());
+      loadSessionContext().then((loaded) => {
+        if (loaded && (!loaded.mustChangePassword || loaded.isPlatformAdmin)) {
+          refreshNotifications();
+        }
+      });
     }
   }, [activeTenantOverride, loadSessionContext, refreshNotifications]);
 
@@ -390,7 +364,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ]);
 
   const loginWithCredentials = async (params: {
-    loginMethod: "workspace_code" | "subdomain";
+    loginMethod?: "credentials" | "workspace_code" | "subdomain";
     workspaceCode?: string;
     subdomain?: string;
     identifier: string;
@@ -398,21 +372,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }) => {
     const res = await fetch("/api/auth/login", {
       method: "POST",
-      credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        loginMethod: params.loginMethod || "credentials",
+        ...(params.workspaceCode ? { workspaceCode: params.workspaceCode } : {}),
+        ...(params.subdomain ? { subdomain: params.subdomain } : {}),
+        identifier: params.identifier,
+        password: params.password,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || "Sign in failed");
     }
-    localStorage.setItem("stratahr_has_session", "1");
     authModeRef.current = "jwt";
     tokenRef.current = data.accessToken;
     refreshTokenRef.current = data.refreshToken;
     setActiveTenantOverride(null);
-    await loadSessionContext();
-    await refreshNotifications();
+    const loaded = await loadSessionContext();
+    if (loaded && (!loaded.mustChangePassword || loaded.isPlatformAdmin)) {
+      await refreshNotifications();
+    }
   };
 
   const loginWithGoogle = async () => {
@@ -426,8 +406,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify({ idToken }),
     }).catch(() => {});
     setActiveTenantOverride(null);
-    await loadSessionContext();
-    await refreshNotifications();
+    const loaded = await loadSessionContext();
+    if (loaded && (!loaded.mustChangePassword || loaded.isPlatformAdmin)) {
+      await refreshNotifications();
+    }
   };
 
   const changePassword = async (currentPassword: string, newPassword: string) => {
@@ -442,8 +424,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
     tokenRef.current = res.accessToken;
     refreshTokenRef.current = res.refreshToken;
-    await loadSessionContext();
-    await refreshNotifications();
+    const loaded = await loadSessionContext();
+    if (loaded && (!loaded.mustChangePassword || loaded.isPlatformAdmin)) {
+      await refreshNotifications();
+    }
   };
 
   const logout = async () => {
@@ -455,11 +439,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await signOut(firebaseAuth);
       }
     } finally {
-      localStorage.removeItem("stratahr_has_session");
       authModeRef.current = null;
       tokenRef.current = null;
       refreshTokenRef.current = null;
       setActiveTenantOverride(null);
+      setActiveBranchOverride(null);
+      setAvailableBranches([]);
       setUser(null);
       setNotifications([]);
       setUnreadCount(0);
@@ -492,11 +477,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         user,
         availableTenants,
+        availableBranches,
         activeTenantOverride,
+        activeBranchOverride,
         loading,
         notifications,
         unreadCount,
         setActiveTenantOverride,
+        setActiveBranchOverride,
+        refreshSessionContext: loadSessionContext,
         getAccessToken: getValidToken,
         apiFetch,
         loginWithCredentials,

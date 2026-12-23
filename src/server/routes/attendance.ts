@@ -17,22 +17,20 @@ import {
   requireAuth,
   requirePermission,
   resolveAccessScope,
+  resolveAllowedBranchIds,
 } from "../middleware/auth.ts";
 import { createAndEmitNotification, recordAuditLog } from "../services/realtime.ts";
+import { idempotencyGuard } from "../middleware/observability.ts";
+import {
+  computeWorkingHours,
+  csvCell,
+  evaluateAttendanceRule,
+  parsePositiveInt,
+  validateSafeExternalUrl,
+} from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
-
-function computeWorkingHours(firstIn?: string | null, lastOut?: string | null, breakMinutes = 60): string {
-  if (!firstIn || !lastOut) return "0.00";
-  const [inH, inM] = firstIn.split(":").map(Number);
-  const [outH, outM] = lastOut.split(":").map(Number);
-  if (Number.isNaN(inH) || Number.isNaN(outH)) return "0.00";
-  let diff = outH * 60 + outM - (inH * 60 + inM);
-  if (diff < 0) diff += 24 * 60; // overnight shift support
-  const netMinutes = Math.max(0, diff - breakMinutes);
-  return (netMinutes / 60).toFixed(2);
-}
 
 // Get attendance records (filterable by date range, employee, department, branch, status)
 router.get("/", requirePermission("attendance", "read"), async (req: AuthRequest, res) => {
@@ -65,18 +63,24 @@ router.get("/", requirePermission("attendance", "read"), async (req: AuthRequest
 
     const scope = resolveAccessScope(req.auth!);
     const tenantWide = isTenantWideScope(req.auth!);
-    const managerScoped = scope === "manager_mss";
+    const isBranchMgr = req.auth!.isBranchScoped;
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    const managerScoped = scope === "manager_mss" && !isBranchMgr;
     const managerEmpId = req.auth!.employeeId;
 
-    const visibleEmpList = tenantWide
-      ? empList
-      : managerEmpId
-      ? empList.filter(
-          (e) =>
-            e.id === managerEmpId || (managerScoped && e.reportingManagerId === managerEmpId)
-        )
-      : [];
-    const allowedEmpIds = tenantWide ? null : new Set(visibleEmpList.map((e) => e.id));
+    const visibleEmpList =
+      allowedBranchIds !== null
+        ? empList.filter((e) => e.branchId !== null && allowedBranchIds.includes(e.branchId))
+        : tenantWide
+        ? empList
+        : managerEmpId
+        ? empList.filter(
+            (e) =>
+              e.id === managerEmpId || (managerScoped && e.reportingManagerId === managerEmpId)
+          )
+        : [];
+    const allowedEmpIds =
+      allowedBranchIds === null && tenantWide ? null : new Set(visibleEmpList.map((e) => e.id));
 
     const empMap = Object.fromEntries(empList.map((e) => [e.id, e]));
     const deptMap = Object.fromEntries(deptList.map((d) => [d.id, d.name]));
@@ -137,39 +141,54 @@ router.post("/manual", requirePermission("attendance", "create"), async (req: Au
     }
 
     const tid = req.auth!.tenantId;
-    const hours = computeWorkingHours(parsed.data.firstIn, parsed.data.lastOut, parsed.data.breakMinutes);
 
-    const [existing] = await db
-      .select()
-      .from(attendanceRecords)
-      .where(
-        and(
-          eq(attendanceRecords.tenantId, tid),
-          eq(attendanceRecords.employeeId, parsed.data.employeeId),
-          eq(attendanceRecords.attendanceDate, parsed.data.attendanceDate)
-        )
-      )
+    // Verify target employee belongs to this tenant
+    const [targetEmp] = await db
+      .select({ id: employees.id })
+      .from(employees)
+      .where(and(eq(employees.id, parsed.data.employeeId), eq(employees.tenantId, tid)))
       .limit(1);
+    if (!targetEmp) {
+      return res.status(404).json({ error: "Employee not found in this organization." });
+    }
 
-    let saved;
-    if (existing) {
-      const [updated] = await db
-        .update(attendanceRecords)
-        .set({
-          status: parsed.data.status,
-          firstIn: parsed.data.firstIn || null,
-          lastOut: parsed.data.lastOut || null,
-          breakMinutes: parsed.data.breakMinutes,
-          workingHours: hours,
-          isMissingPunch: Boolean(parsed.data.firstIn && !parsed.data.lastOut),
-          source: "manual",
-          notes: parsed.data.notes || null,
-        })
-        .where(eq(attendanceRecords.id, existing.id))
-        .returning();
-      saved = updated;
-    } else {
-      const [inserted] = await db
+    const evaluation = evaluateAttendanceRule(parsed.data.firstIn, parsed.data.lastOut, {
+      breakMinutes: parsed.data.breakMinutes,
+    });
+
+    const saved = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(attendanceRecords)
+        .where(
+          and(
+            eq(attendanceRecords.tenantId, tid),
+            eq(attendanceRecords.employeeId, parsed.data.employeeId),
+            eq(attendanceRecords.attendanceDate, parsed.data.attendanceDate)
+          )
+        )
+        .limit(1);
+
+      if (existing) {
+        const [updated] = await tx
+          .update(attendanceRecords)
+          .set({
+            status: parsed.data.status,
+            firstIn: parsed.data.firstIn || null,
+            lastOut: parsed.data.lastOut || null,
+            breakMinutes: parsed.data.breakMinutes,
+            workingHours: evaluation.workingHours,
+            isEarlyDeparture: evaluation.isEarlyDeparture,
+            isMissingPunch: evaluation.isMissingPunch,
+            source: "manual",
+            notes: parsed.data.notes || null,
+          })
+          .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)))
+          .returning();
+        return updated;
+      }
+
+      const [inserted] = await tx
         .insert(attendanceRecords)
         .values({
           tenantId: tid,
@@ -179,14 +198,15 @@ router.post("/manual", requirePermission("attendance", "create"), async (req: Au
           firstIn: parsed.data.firstIn || null,
           lastOut: parsed.data.lastOut || null,
           breakMinutes: parsed.data.breakMinutes,
-          workingHours: hours,
-          isMissingPunch: Boolean(parsed.data.firstIn && !parsed.data.lastOut),
+          workingHours: evaluation.workingHours,
+          isEarlyDeparture: evaluation.isEarlyDeparture,
+          isMissingPunch: evaluation.isMissingPunch,
           source: "manual",
           notes: parsed.data.notes || null,
         })
         .returning();
-      saved = inserted;
-    }
+      return inserted;
+    });
 
     await recordAuditLog({
       tenantId: tid,
@@ -195,11 +215,16 @@ router.post("/manual", requirePermission("attendance", "create"), async (req: Au
       action: "attendance.adjusted",
       resourceType: "attendance",
       resourceId: saved.id,
-      details: { date: parsed.data.attendanceDate, status: parsed.data.status },
+      details: {
+        employeeId: parsed.data.employeeId,
+        date: parsed.data.attendanceDate,
+        status: parsed.data.status,
+        overtimeHours: evaluation.overtimeHours,
+      },
       ipAddress: req.ip,
     });
 
-    res.status(201).json({ record: saved });
+    res.status(201).json({ record: saved, evaluation });
   } catch (err) {
     console.error("Manual attendance failed:", err);
     res.status(500).json({ error: "Failed to save attendance entry" });
@@ -207,91 +232,96 @@ router.post("/manual", requirePermission("attendance", "create"), async (req: Au
 });
 
 // ESS Web Clock-In / Clock-Out
-router.post("/clock", async (req: AuthRequest, res) => {
+router.post("/clock", idempotencyGuard, async (req: AuthRequest, res) => {
   try {
     if (!req.auth!.employeeId) {
       return res.status(400).json({ error: "No employee profile linked to your account." });
     }
-    const { action, clientDate, clientTime } = req.body as {
-      action: "in" | "out";
-      clientDate?: string;
-      clientTime?: string;
-    };
+    const clockSchema = z.object({ action: z.enum(["in", "out"]) });
+    const parsed = clockSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Clock action must be 'in' or 'out'." });
+    }
+
+    const { action } = parsed.data;
     const tid = req.auth!.tenantId;
     const empId = req.auth!.employeeId;
     const now = new Date();
-    const serverDate = now.toISOString().slice(0, 10);
-    const isValidClientDate =
-      typeof clientDate === "string" &&
-      /^\d{4}-\d{2}-\d{2}$/.test(clientDate) &&
-      Math.abs(Date.parse(`${clientDate}T00:00:00Z`) - Date.parse(`${serverDate}T00:00:00Z`)) <=
-        86_400_000;
-    const isValidClientTime =
-      typeof clientTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(clientTime);
+    const today = now.toISOString().slice(0, 10);
+    const timeStr = now.toTimeString().slice(0, 5);
 
-    const today = isValidClientDate ? clientDate! : serverDate;
-    const timeStr = isValidClientTime ? clientTime! : now.toTimeString().slice(0, 5);
-
-    const [existing] = await db
-      .select()
-      .from(attendanceRecords)
-      .where(
-        and(
-          eq(attendanceRecords.tenantId, tid),
-          eq(attendanceRecords.employeeId, empId),
-          eq(attendanceRecords.attendanceDate, today)
+    const outcome = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(attendanceRecords)
+        .where(
+          and(
+            eq(attendanceRecords.tenantId, tid),
+            eq(attendanceRecords.employeeId, empId),
+            eq(attendanceRecords.attendanceDate, today)
+          )
         )
-      )
-      .limit(1);
+        .limit(1);
 
-    if (action === "in") {
-      if (existing?.firstIn) {
-        return res.status(400).json({ error: `Already checked in today at ${existing.firstIn}.` });
-      }
-      const isLate = timeStr > "09:15";
-      if (existing) {
-        const [updated] = await db
-          .update(attendanceRecords)
-          .set({
+      if (action === "in") {
+        if (existing?.firstIn) {
+          return { ok: false as const, status: 409, error: `Already checked in today at ${existing.firstIn}.` };
+        }
+        const evaluation = evaluateAttendanceRule(timeStr, null);
+        if (existing) {
+          const [updated] = await tx
+            .update(attendanceRecords)
+            .set({
+              firstIn: timeStr,
+              status: evaluation.isLate ? "late" : "present",
+              isMissingPunch: true,
+              source: "web_punch",
+            })
+            .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)))
+            .returning();
+          return { ok: true as const, status: 200, record: updated };
+        }
+        const [inserted] = await tx
+          .insert(attendanceRecords)
+          .values({
+            tenantId: tid,
+            employeeId: empId,
+            attendanceDate: today,
+            status: evaluation.isLate ? "late" : "present",
             firstIn: timeStr,
-            status: isLate ? "late" : "present",
-            isMissingPunch: false,
+            isMissingPunch: true,
             source: "web_punch",
           })
-          .where(eq(attendanceRecords.id, existing.id))
           .returning();
-        return res.json({ record: updated });
+        return { ok: true as const, status: 201, record: inserted };
+      } else {
+        if (!existing || !existing.firstIn) {
+          return { ok: false as const, status: 400, error: "Cannot check out before checking in." };
+        }
+        if (existing.lastOut) {
+          return { ok: false as const, status: 409, error: `Already checked out today at ${existing.lastOut}.` };
+        }
+        const evaluation = evaluateAttendanceRule(existing.firstIn, timeStr, {
+          breakMinutes: existing.breakMinutes,
+        });
+        const [updated] = await tx
+          .update(attendanceRecords)
+          .set({
+            lastOut: timeStr,
+            workingHours: evaluation.workingHours,
+            isEarlyDeparture: evaluation.isEarlyDeparture,
+            isMissingPunch: false,
+          })
+          .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)))
+          .returning();
+        return { ok: true as const, status: 200, record: updated };
       }
-      const [inserted] = await db
-        .insert(attendanceRecords)
-        .values({
-          tenantId: tid,
-          employeeId: empId,
-          attendanceDate: today,
-          status: isLate ? "late" : "present",
-          firstIn: timeStr,
-          source: "web_punch",
-        })
-        .returning();
-      return res.status(201).json({ record: inserted });
-    } else {
-      if (!existing || !existing.firstIn) {
-        return res.status(400).json({ error: "Cannot check out before checking in." });
-      }
-      const hours = computeWorkingHours(existing.firstIn, timeStr, existing.breakMinutes);
-      const isEarly = timeStr < "17:45";
-      const [updated] = await db
-        .update(attendanceRecords)
-        .set({
-          lastOut: timeStr,
-          workingHours: hours,
-          isEarlyDeparture: isEarly,
-          isMissingPunch: false,
-        })
-        .where(eq(attendanceRecords.id, existing.id))
-        .returning();
-      return res.json({ record: updated });
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({ error: outcome.error });
     }
+    return res.status(outcome.status).json({ record: outcome.record });
   } catch (err) {
     console.error("Clock action failed:", err);
     res.status(500).json({ error: "Failed to record clock punch" });
@@ -376,11 +406,19 @@ router.post("/regularizations", async (req: AuthRequest, res) => {
 
 router.post("/regularizations/:id/review", requirePermission("attendance", "approve"), async (req: AuthRequest, res) => {
   try {
-    const regId = Number(req.params.id);
-    const { decision, reviewNotes } = req.body as { decision: "approved" | "rejected"; reviewNotes?: string };
-    if (decision !== "approved" && decision !== "rejected") {
-      return res.status(400).json({ error: "Decision must be approved or rejected" });
+    const regId = parsePositiveInt(req.params.id);
+    if (!regId) {
+      return res.status(400).json({ error: "Invalid regularization ID." });
     }
+    const reviewSchema = z.object({
+      decision: z.enum(["approved", "rejected"]),
+      reviewNotes: z.string().max(1000).optional(),
+    });
+    const parsed = reviewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Decision must be approved or rejected." });
+    }
+    const { decision, reviewNotes } = parsed.data;
     const tid = req.auth!.tenantId;
 
     const [existingReg] = await db
@@ -412,66 +450,80 @@ router.post("/regularizations/:id/review", requirePermission("attendance", "appr
       }
     }
 
-    const [reg] = await db
-      .update(attendanceRegularizations)
-      .set({
-        status: decision,
-        reviewedBy: req.auth!.userId,
-        reviewedAt: new Date(),
-        reviewNotes: reviewNotes || null,
-      })
-      .where(and(eq(attendanceRegularizations.id, regId), eq(attendanceRegularizations.tenantId, tid)))
-      .returning();
-
-    if (!reg) {
-      return res.status(404).json({ error: "Regularization request not found" });
-    }
-
-    if (decision === "approved") {
-      const hours = computeWorkingHours(reg.requestedIn, reg.requestedOut, 60);
-      const [existing] = await db
-        .select()
-        .from(attendanceRecords)
+    const reg = await db.transaction(async (tx) => {
+      const [updatedReg] = await tx
+        .update(attendanceRegularizations)
+        .set({
+          status: decision,
+          reviewedBy: req.auth!.userId,
+          reviewedAt: new Date(),
+          reviewNotes: reviewNotes?.trim() || null,
+        })
         .where(
           and(
-            eq(attendanceRecords.tenantId, tid),
-            eq(attendanceRecords.employeeId, reg.employeeId),
-            eq(attendanceRecords.attendanceDate, reg.attendanceDate)
+            eq(attendanceRegularizations.id, regId),
+            eq(attendanceRegularizations.tenantId, tid),
+            eq(attendanceRegularizations.status, "pending")
           )
         )
-        .limit(1);
+        .returning();
 
-      if (existing) {
-        await db
-          .update(attendanceRecords)
-          .set({
-            status: "present",
-            firstIn: reg.requestedIn,
-            lastOut: reg.requestedOut,
-            workingHours: hours,
-            isMissingPunch: false,
-            notes: `Regularized: ${reg.reason}`,
-          })
-          .where(eq(attendanceRecords.id, existing.id));
-      } else {
-        await db.insert(attendanceRecords).values({
-          tenantId: tid,
-          employeeId: reg.employeeId,
-          attendanceDate: reg.attendanceDate,
-          status: "present",
-          firstIn: reg.requestedIn,
-          lastOut: reg.requestedOut,
-          workingHours: hours,
-          source: "manual",
-          notes: `Regularized: ${reg.reason}`,
-        });
+      if (!updatedReg) {
+        return null;
       }
+
+      if (decision === "approved") {
+        const hours = computeWorkingHours(updatedReg.requestedIn, updatedReg.requestedOut, 60);
+        const [existing] = await tx
+          .select()
+          .from(attendanceRecords)
+          .where(
+            and(
+              eq(attendanceRecords.tenantId, tid),
+              eq(attendanceRecords.employeeId, updatedReg.employeeId),
+              eq(attendanceRecords.attendanceDate, updatedReg.attendanceDate)
+            )
+          )
+          .limit(1);
+
+        if (existing) {
+          await tx
+            .update(attendanceRecords)
+            .set({
+              status: "present",
+              firstIn: updatedReg.requestedIn,
+              lastOut: updatedReg.requestedOut,
+              workingHours: hours,
+              isMissingPunch: false,
+              notes: `Regularized: ${updatedReg.reason}`,
+            })
+            .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)));
+        } else {
+          await tx.insert(attendanceRecords).values({
+            tenantId: tid,
+            employeeId: updatedReg.employeeId,
+            attendanceDate: updatedReg.attendanceDate,
+            status: "present",
+            firstIn: updatedReg.requestedIn,
+            lastOut: updatedReg.requestedOut,
+            workingHours: hours,
+            source: "manual",
+            notes: `Regularized: ${updatedReg.reason}`,
+          });
+        }
+      }
+
+      return updatedReg;
+    });
+
+    if (!reg) {
+      return res.status(409).json({ error: "Regularization request has already been processed." });
     }
 
     const [emp] = await db
       .select()
       .from(employees)
-      .where(eq(employees.id, reg.employeeId))
+      .where(and(eq(employees.id, reg.employeeId), eq(employees.tenantId, tid)))
       .limit(1);
     if (emp?.userId) {
       await createAndEmitNotification({
@@ -540,11 +592,28 @@ router.post("/biometric", requirePermission("attendance", "create"), async (req:
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid device payload" });
     }
+    const tid = req.auth!.tenantId;
+    if (parsed.data.branchId) {
+      const [branch] = await db
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, parsed.data.branchId), eq(branches.tenantId, tid)))
+        .limit(1);
+      if (!branch) {
+        return res.status(400).json({ error: "Selected branch does not belong to this organization." });
+      }
+    }
+    if (parsed.data.endpointUrl?.trim()) {
+      const urlCheck = validateSafeExternalUrl(parsed.data.endpointUrl, ["https:", "http:"]);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: urlCheck.error });
+      }
+    }
     const configured = Boolean(parsed.data.hasCredentials && parsed.data.endpointUrl?.trim());
     const [created] = await db
       .insert(biometricDevices)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         ...parsed.data,
         hasCredentials: configured,
         connectionStatus: configured ? "configured" : "pending_configuration",
@@ -560,7 +629,10 @@ router.post("/biometric", requirePermission("attendance", "create"), async (req:
 // Explicit guard: do NOT simulate hardware sync if vendor API/SDK credentials are not configured
 router.post("/biometric/:id/sync", requirePermission("attendance", "update"), async (req: AuthRequest, res) => {
   try {
-    const deviceId = Number(req.params.id);
+    const deviceId = parsePositiveInt(req.params.id);
+    if (!deviceId) {
+      return res.status(400).json({ error: "Invalid device ID." });
+    }
     const [device] = await db
       .select()
       .from(biometricDevices)
@@ -586,33 +658,54 @@ router.post("/biometric/:id/sync", requirePermission("attendance", "update"), as
   }
 });
 
-// CSV Export for attendance
+// CSV Export for attendance (scoped and formula-injection safe)
 router.get("/export", requirePermission("attendance", "export"), async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
-    const rows = await db
-      .select()
-      .from(attendanceRecords)
-      .where(eq(attendanceRecords.tenantId, tid))
-      .orderBy(desc(attendanceRecords.attendanceDate))
-      .limit(500);
-    const empList = await db.select().from(employees).where(eq(employees.tenantId, tid));
+    const [rows, empList] = await Promise.all([
+      db
+        .select()
+        .from(attendanceRecords)
+        .where(eq(attendanceRecords.tenantId, tid))
+        .orderBy(desc(attendanceRecords.attendanceDate))
+        .limit(500),
+      db.select().from(employees).where(eq(employees.tenantId, tid)),
+    ]);
     const empMap = Object.fromEntries(empList.map((e) => [e.id, e]));
 
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    const managerEmpId = req.auth!.employeeId;
+    const visibleRows = tenantWide
+      ? rows
+      : managerEmpId
+      ? rows.filter((r) => {
+          const emp = empMap[r.employeeId];
+          return (
+            r.employeeId === managerEmpId ||
+            (scope === "manager_mss" && emp?.reportingManagerId === managerEmpId)
+          );
+        })
+      : [];
+
     const lines = [
-      "Date,Employee Code,Employee Name,Status,First In,Last Out,Break (min),Working Hours,Source",
-      ...rows.map((r) => {
+      "Date,Employee Code,Employee Name,Status,First In,Last Out,Break (min),Working Hours,Overtime Hours,Source",
+      ...visibleRows.map((r) => {
         const emp = empMap[r.employeeId];
+        const evaluation = evaluateAttendanceRule(r.firstIn, r.lastOut, {
+          breakMinutes: r.breakMinutes,
+        });
         return [
-          r.attendanceDate,
-          emp?.employeeCode || "",
-          `"${(emp?.fullName || "").replace(/"/g, '""')}"`,
-          r.status,
-          r.firstIn || "",
-          r.lastOut || "",
-          r.breakMinutes,
-          r.workingHours || "0",
-          r.source,
+          csvCell(r.attendanceDate),
+          csvCell(emp?.employeeCode || ""),
+          csvCell(emp?.fullName || ""),
+          csvCell(r.status),
+          csvCell(r.firstIn || ""),
+          csvCell(r.lastOut || ""),
+          csvCell(r.breakMinutes),
+          csvCell(r.workingHours || "0"),
+          csvCell(evaluation.overtimeHours.toFixed(2)),
+          csvCell(r.source),
         ].join(",");
       }),
     ];

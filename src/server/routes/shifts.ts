@@ -11,10 +11,14 @@ import {
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  isTenantWideScope,
   requireAuth,
   requirePermission,
+  resolveAccessScope,
+  resolveAllowedBranchIds,
 } from "../middleware/auth.ts";
 import { createAndEmitNotification, recordAuditLog } from "../services/realtime.ts";
+import { detectShiftConflicts, parsePositiveInt } from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
@@ -54,13 +58,41 @@ router.get("/", async (req: AuthRequest, res) => {
     const shiftMap = Object.fromEntries(shiftList.map((s) => [s.id, s]));
     const deptMap = Object.fromEntries(deptList.map((d) => [d.id, d.name]));
 
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    const isBranchMgr = req.auth!.isBranchScoped;
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    const managerScoped = scope === "manager_mss" && !isBranchMgr;
+    const managerEmpId = req.auth!.employeeId;
+
+    const scopedEmployees =
+      allowedBranchIds !== null
+        ? empList.filter((e) => e.branchId !== null && allowedBranchIds.includes(e.branchId))
+        : tenantWide
+        ? empList
+        : managerEmpId
+        ? empList.filter(
+            (e) =>
+              e.id === managerEmpId ||
+              (managerScoped && e.reportingManagerId === managerEmpId)
+          )
+        : [];
+    const allowedEmpIds =
+      allowedBranchIds === null && tenantWide ? null : new Set(scopedEmployees.map((e) => e.id));
+
     const filteredEmployees = departmentId
-      ? empList.filter((e) => e.departmentId === departmentId)
-      : empList;
+      ? scopedEmployees.filter((e) => e.departmentId === departmentId)
+      : scopedEmployees;
+    const visibleRoster = allowedEmpIds
+      ? rosterList.filter((r) => allowedEmpIds.has(r.employeeId))
+      : rosterList;
+    const visibleChangeReqs = allowedEmpIds
+      ? changeReqs.filter((c) => allowedEmpIds.has(c.employeeId))
+      : changeReqs;
 
     res.json({
       shifts: shiftList,
-      roster: rosterList.map((r) => ({
+      roster: visibleRoster.map((r) => ({
         ...r,
         shiftName: shiftMap[r.shiftId]?.name || "Shift",
         shiftCode: shiftMap[r.shiftId]?.code || "",
@@ -72,7 +104,7 @@ router.get("/", async (req: AuthRequest, res) => {
         departmentName: e.departmentId ? deptMap[e.departmentId] || "—" : "—",
       })),
       departments: deptList,
-      changeRequests: changeReqs.map((c) => ({
+      changeRequests: visibleChangeReqs.map((c) => ({
         ...c,
         employeeName: empMap[c.employeeId]?.fullName || "Employee",
         employeeCode: empMap[c.employeeId]?.employeeCode || "",
@@ -136,20 +168,35 @@ router.post("/assign", requirePermission("shifts", "create"), async (req: AuthRe
     }
     const tid = req.auth!.tenantId;
 
-    // Remove existing assignments on those dates for those employees, then insert cleanly
-    await db
-      .delete(rosterAssignments)
-      .where(
-        and(
-          eq(rosterAssignments.tenantId, tid),
-          inArray(rosterAssignments.employeeId, parsed.data.employeeIds),
-          inArray(rosterAssignments.rosterDate, parsed.data.dates)
-        )
-      );
+    // Validate shift and all target employees belong to this tenant
+    const [targetShift] = await db
+      .select()
+      .from(shifts)
+      .where(and(eq(shifts.id, parsed.data.shiftId), eq(shifts.tenantId, tid)))
+      .limit(1);
+    if (!targetShift) {
+      return res.status(404).json({ error: "Shift not found in this workspace." });
+    }
 
-    const rows = [];
-    for (const empId of parsed.data.employeeIds) {
-      for (const dt of parsed.data.dates) {
+    const uniqueEmpIds = Array.from(new Set(parsed.data.employeeIds));
+    const uniqueDates = Array.from(new Set(parsed.data.dates)).sort();
+    const validEmps = await db
+      .select({ id: employees.id })
+      .from(employees)
+      .where(and(eq(employees.tenantId, tid), inArray(employees.id, uniqueEmpIds)));
+    if (validEmps.length !== uniqueEmpIds.length) {
+      return res.status(400).json({ error: "One or more selected employees do not belong to this workspace." });
+    }
+
+    const rows: Array<{
+      tenantId: number;
+      employeeId: number;
+      shiftId: number;
+      rosterDate: string;
+      status: string;
+    }> = [];
+    for (const empId of uniqueEmpIds) {
+      for (const dt of uniqueDates) {
         rows.push({
           tenantId: tid,
           employeeId: empId,
@@ -159,7 +206,54 @@ router.post("/assign", requirePermission("shifts", "create"), async (req: AuthRe
         });
       }
     }
-    await db.insert(rosterAssignments).values(rows);
+
+    const warnings = await db.transaction(async (tx) => {
+      await tx
+        .delete(rosterAssignments)
+        .where(
+          and(
+            eq(rosterAssignments.tenantId, tid),
+            inArray(rosterAssignments.employeeId, uniqueEmpIds),
+            inArray(rosterAssignments.rosterDate, uniqueDates)
+          )
+        );
+
+      await tx.insert(rosterAssignments).values(rows);
+
+      // Compute rest-gap conflict warnings across adjacent dates
+      const minDate = new Date(`${uniqueDates[0]}T00:00:00Z`);
+      minDate.setUTCDate(minDate.getUTCDate() - 1);
+      const maxDate = new Date(`${uniqueDates[uniqueDates.length - 1]}T00:00:00Z`);
+      maxDate.setUTCDate(maxDate.getUTCDate() + 1);
+
+      const [surroundingRoster, allShifts] = await Promise.all([
+        tx
+          .select({
+            employeeId: rosterAssignments.employeeId,
+            rosterDate: rosterAssignments.rosterDate,
+            shiftId: rosterAssignments.shiftId,
+          })
+          .from(rosterAssignments)
+          .where(
+            and(
+              eq(rosterAssignments.tenantId, tid),
+              inArray(rosterAssignments.employeeId, uniqueEmpIds),
+              gte(rosterAssignments.rosterDate, minDate.toISOString().slice(0, 10)),
+              lte(rosterAssignments.rosterDate, maxDate.toISOString().slice(0, 10))
+            )
+          ),
+        tx.select().from(shifts).where(eq(shifts.tenantId, tid)),
+      ]);
+
+      const shiftsById = new Map(
+        allShifts.map((s) => [s.id, { startTime: s.startTime, endTime: s.endTime, name: s.name }])
+      );
+      return detectShiftConflicts({
+        assignments: surroundingRoster,
+        shiftsById,
+        minRestHours: 11,
+      });
+    });
 
     await recordAuditLog({
       tenantId: tid,
@@ -167,11 +261,15 @@ router.post("/assign", requirePermission("shifts", "create"), async (req: AuthRe
       actorName: req.auth!.fullName,
       action: "shift.roster_assigned",
       resourceType: "roster",
-      details: { employees: parsed.data.employeeIds.length, dates: parsed.data.dates.length },
+      details: {
+        employees: uniqueEmpIds.length,
+        dates: uniqueDates.length,
+        conflictWarnings: warnings.length,
+      },
       ipAddress: req.ip,
     });
 
-    res.status(201).json({ assignedCount: rows.length });
+    res.status(201).json({ assignedCount: rows.length, warnings });
   } catch (err) {
     console.error("Roster assign failed:", err);
     res.status(500).json({ error: "Failed to assign shift roster" });
@@ -195,10 +293,30 @@ router.post("/change-requests", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid shift request" });
     }
 
+    const tid = req.auth!.tenantId;
+    const [reqShift] = await db
+      .select({ id: shifts.id })
+      .from(shifts)
+      .where(and(eq(shifts.id, parsed.data.requestedShiftId), eq(shifts.tenantId, tid)))
+      .limit(1);
+    if (!reqShift) {
+      return res.status(404).json({ error: "Requested shift not found in this workspace." });
+    }
+    if (parsed.data.currentShiftId) {
+      const [curShift] = await db
+        .select({ id: shifts.id })
+        .from(shifts)
+        .where(and(eq(shifts.id, parsed.data.currentShiftId), eq(shifts.tenantId, tid)))
+        .limit(1);
+      if (!curShift) {
+        return res.status(400).json({ error: "Current shift not found in this workspace." });
+      }
+    }
+
     const [created] = await db
       .insert(shiftChangeRequests)
       .values({
-        tenantId: req.auth!.tenantId,
+        tenantId: tid,
         employeeId: req.auth!.employeeId,
         currentShiftId: parsed.data.currentShiftId || null,
         requestedShiftId: parsed.data.requestedShiftId,
@@ -217,49 +335,98 @@ router.post("/change-requests", async (req: AuthRequest, res) => {
 // Review shift change request
 router.post("/change-requests/:id/review", requirePermission("shifts", "approve"), async (req: AuthRequest, res) => {
   try {
-    const reqId = Number(req.params.id);
-    const { decision, reviewNotes } = req.body as { decision: "approved" | "rejected"; reviewNotes?: string };
+    const reqId = parsePositiveInt(req.params.id);
+    if (!reqId) {
+      return res.status(400).json({ error: "Invalid shift change request ID." });
+    }
+    const reviewSchema = z.object({
+      decision: z.enum(["approved", "rejected"]),
+      reviewNotes: z.string().max(1000).optional(),
+    });
+    const parsed = reviewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Decision must be approved or rejected." });
+    }
+    const { decision, reviewNotes } = parsed.data;
     const tid = req.auth!.tenantId;
 
-    const [updated] = await db
-      .update(shiftChangeRequests)
-      .set({
-        status: decision,
-        reviewedBy: req.auth!.userId,
-        reviewedAt: new Date(),
-        reviewNotes: reviewNotes || null,
-      })
+    const [existingReq] = await db
+      .select()
+      .from(shiftChangeRequests)
       .where(and(eq(shiftChangeRequests.id, reqId), eq(shiftChangeRequests.tenantId, tid)))
-      .returning();
-
-    if (!updated) {
+      .limit(1);
+    if (!existingReq) {
       return res.status(404).json({ error: "Shift change request not found" });
     }
 
-    if (decision === "approved") {
-      await db
-        .delete(rosterAssignments)
+    if (!isTenantWideScope(req.auth!)) {
+      if (resolveAccessScope(req.auth!) !== "manager_mss" || !req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: No employee profile is linked to your manager account.",
+        });
+      }
+      const [targetEmp] = await db
+        .select({ id: employees.id, reportingManagerId: employees.reportingManagerId })
+        .from(employees)
+        .where(and(eq(employees.id, existingReq.employeeId), eq(employees.tenantId, tid)))
+        .limit(1);
+      if (!targetEmp || targetEmp.reportingManagerId !== req.auth!.employeeId) {
+        return res.status(403).json({
+          error: "Forbidden: You can only review shift requests for your direct reports.",
+        });
+      }
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const [nextReq] = await tx
+        .update(shiftChangeRequests)
+        .set({
+          status: decision,
+          reviewedBy: req.auth!.userId,
+          reviewedAt: new Date(),
+          reviewNotes: reviewNotes?.trim() || null,
+        })
         .where(
           and(
-            eq(rosterAssignments.tenantId, tid),
-            eq(rosterAssignments.employeeId, updated.employeeId),
-            eq(rosterAssignments.rosterDate, updated.effectiveDate)
+            eq(shiftChangeRequests.id, reqId),
+            eq(shiftChangeRequests.tenantId, tid),
+            eq(shiftChangeRequests.status, "pending")
           )
-        );
-      await db.insert(rosterAssignments).values({
-        tenantId: tid,
-        employeeId: updated.employeeId,
-        shiftId: updated.requestedShiftId,
-        rosterDate: updated.effectiveDate,
-        status: "scheduled",
-        notes: "Updated via approved shift change",
-      });
+        )
+        .returning();
+
+      if (!nextReq) return null;
+
+      if (decision === "approved") {
+        await tx
+          .delete(rosterAssignments)
+          .where(
+            and(
+              eq(rosterAssignments.tenantId, tid),
+              eq(rosterAssignments.employeeId, nextReq.employeeId),
+              eq(rosterAssignments.rosterDate, nextReq.effectiveDate)
+            )
+          );
+        await tx.insert(rosterAssignments).values({
+          tenantId: tid,
+          employeeId: nextReq.employeeId,
+          shiftId: nextReq.requestedShiftId,
+          rosterDate: nextReq.effectiveDate,
+          status: "scheduled",
+          notes: "Updated via approved shift change",
+        });
+      }
+      return nextReq;
+    });
+
+    if (!updated) {
+      return res.status(409).json({ error: "Shift change request has already been processed." });
     }
 
     const [emp] = await db
       .select()
       .from(employees)
-      .where(eq(employees.id, updated.employeeId))
+      .where(and(eq(employees.id, updated.employeeId), eq(employees.tenantId, tid)))
       .limit(1);
     if (emp?.userId) {
       await createAndEmitNotification({

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
 import {
@@ -21,6 +21,7 @@ import {
 } from "../middleware/auth.ts";
 import { HRMS_MODULES } from "../permissions.ts";
 import { recordAuditLog } from "../services/realtime.ts";
+import { csvCell, parsePositiveInt, validatePasswordStrength } from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
@@ -220,11 +221,11 @@ router.get("/users", requirePermission("roles", "read"), async (req: AuthRequest
 });
 
 const createUserSchema = z.object({
-  fullName: z.string().min(2),
-  email: z.string().email(),
+  fullName: z.string().trim().min(2),
+  email: z.string().trim().max(254).email(),
   mobile: z.string().optional(),
   roleId: z.number().int().positive(),
-  password: z.string().min(6),
+  password: z.string().min(8),
 });
 
 router.post("/users", requirePermission("roles", "create"), async (req: AuthRequest, res) => {
@@ -232,6 +233,10 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
     const parsed = createUserSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid user data" });
+    }
+    const pwCheck = validatePasswordStrength(parsed.data.password);
+    if (!pwCheck.ok) {
+      return res.status(400).json({ error: pwCheck.error });
     }
 
     const [targetRole] = await db
@@ -251,6 +256,16 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
       return res.status(403).json({ error: assignCheck.error });
     }
 
+    const cleanEmail = parsed.data.email.trim().toLowerCase();
+    const [dupEmail] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`LOWER(TRIM(${users.email})) = ${cleanEmail}`)
+      .limit(1);
+    if (dupEmail) {
+      return res.status(409).json({ error: "A user account with this email already exists." });
+    }
+
     const passwordHash = await bcrypt.hash(parsed.data.password, 10);
     const [created] = await db
       .insert(users)
@@ -258,7 +273,7 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
         uid: `usr-${crypto.randomUUID()}`,
         tenantId: req.auth!.tenantId,
         roleId: targetRole.id,
-        email: parsed.data.email.trim().toLowerCase(),
+        email: cleanEmail,
         mobile: parsed.data.mobile || null,
         passwordHash,
         fullName: parsed.data.fullName.trim(),
@@ -295,16 +310,22 @@ router.post("/users", requirePermission("roles", "create"), async (req: AuthRequ
 
 router.patch("/users/:id", requirePermission("roles", "update"), async (req: AuthRequest, res) => {
   try {
-    const userId = Number(req.params.id);
-    if (!Number.isInteger(userId) || userId <= 0) {
+    const userId = parsePositiveInt(req.params.id);
+    if (!userId) {
       return res.status(400).json({ error: "Invalid user ID." });
     }
 
-    const { isActive, roleId, newPassword } = req.body as {
-      isActive?: boolean;
-      roleId?: number;
-      newPassword?: string;
-    };
+    const patchUserSchema = z.object({
+      isActive: z.boolean().optional(),
+      roleId: z.number().int().positive().optional(),
+      newPassword: z.string().optional(),
+    });
+    const parsed = patchUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid user update payload." });
+    }
+
+    const { isActive, roleId, newPassword } = parsed.data;
 
     const [existingTarget] = await db
       .select()
@@ -365,37 +386,52 @@ router.patch("/users/:id", requirePermission("roles", "update"), async (req: Aut
       updates.roleId = newRole.id;
     }
 
-    if (newPassword && newPassword.length >= 6) {
+    if (newPassword !== undefined && newPassword !== "") {
+      const pwCheck = validatePasswordStrength(newPassword);
+      if (!pwCheck.ok) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
       updates.passwordHash = await bcrypt.hash(newPassword, 10);
+      updates.mustChangePassword = true;
     }
 
-    const [updated] = await db
-      .update(users)
-      .set(updates)
-      .where(and(eq(users.id, userId), eq(users.tenantId, req.auth!.tenantId)))
-      .returning();
+    if (Object.keys(updates).length === 0) {
+      return res.json({ ok: true });
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(users)
+        .set(updates)
+        .where(and(eq(users.id, userId), eq(users.tenantId, req.auth!.tenantId)))
+        .returning();
+
+      if (!row) return null;
+
+      if (isActive === false || updates.passwordHash) {
+        await tx
+          .update(userSessions)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(userSessions.userId, userId), eq(userSessions.tenantId, req.auth!.tenantId)));
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId: req.auth!.tenantId,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: updates.passwordHash ? "user.password_reset" : "user.updated",
+        resourceType: "user",
+        resourceId: String(row.id),
+        details: { email: row.email, isActive: row.isActive, roleId: row.roleId },
+        ipAddress: req.ip || "127.0.0.1",
+      });
+
+      return row;
+    });
 
     if (!updated) {
       return res.status(404).json({ error: "User not found" });
     }
-
-    if (isActive === false) {
-      await db
-        .update(userSessions)
-        .set({ revokedAt: new Date() })
-        .where(and(eq(userSessions.userId, userId), eq(userSessions.tenantId, req.auth!.tenantId)));
-    }
-
-    await recordAuditLog({
-      tenantId: req.auth!.tenantId,
-      actorUserId: req.auth!.userId,
-      actorName: req.auth!.fullName,
-      action: newPassword ? "user.password_reset" : "user.updated",
-      resourceType: "user",
-      resourceId: updated.id,
-      details: { email: updated.email, isActive: updated.isActive, roleId: updated.roleId },
-      ipAddress: req.ip,
-    });
 
     res.json({ ok: true });
   } catch (err) {
@@ -430,11 +466,28 @@ router.get("/sessions", requirePermission("roles", "read"), async (req: AuthRequ
 
 router.post("/sessions/:id/revoke", requirePermission("roles", "update"), async (req: AuthRequest, res) => {
   try {
-    const sessionId = Number(req.params.id);
-    await db
+    const sessionId = parsePositiveInt(req.params.id);
+    if (!sessionId) {
+      return res.status(400).json({ error: "Invalid session ID." });
+    }
+    const [revoked] = await db
       .update(userSessions)
       .set({ revokedAt: new Date() })
-      .where(and(eq(userSessions.id, sessionId), eq(userSessions.tenantId, req.auth!.tenantId)));
+      .where(and(eq(userSessions.id, sessionId), eq(userSessions.tenantId, req.auth!.tenantId)))
+      .returning({ id: userSessions.id, userId: userSessions.userId });
+    if (!revoked) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    await recordAuditLog({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "session.revoked",
+      resourceType: "user_session",
+      resourceId: revoked.id,
+      details: { targetUserId: revoked.userId },
+      ipAddress: req.ip,
+    });
     res.json({ ok: true });
   } catch (err) {
     console.error("Failed to revoke session:", err);
@@ -460,16 +513,61 @@ router.get("/login-history", requirePermission("roles", "read"), async (req: Aut
 
 router.get("/audit-logs", requirePermission("roles", "read"), async (req: AuthRequest, res) => {
   try {
+    const actionFilter = String(req.query.action || "").trim().toLowerCase();
+    const resourceFilter = String(req.query.resourceType || "").trim().toLowerCase();
+
     const list = await db
       .select()
       .from(auditLogs)
       .where(eq(auditLogs.tenantId, req.auth!.tenantId))
       .orderBy(desc(auditLogs.createdAt))
-      .limit(80);
-    res.json({ logs: list });
+      .limit(200);
+
+    let filtered = list;
+    if (actionFilter) {
+      filtered = filtered.filter((l) => l.action.toLowerCase().includes(actionFilter));
+    }
+    if (resourceFilter && resourceFilter !== "all") {
+      filtered = filtered.filter((l) => l.resourceType.toLowerCase() === resourceFilter);
+    }
+
+    res.json({ logs: filtered.slice(0, 100) });
   } catch (err) {
     console.error("Failed to load audit logs:", err);
     res.status(500).json({ error: "Failed to load audit logs" });
+  }
+});
+
+router.get("/audit-logs/export", requirePermission("roles", "export"), async (req: AuthRequest, res) => {
+  try {
+    const list = await db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.tenantId, req.auth!.tenantId))
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(1000);
+
+    const lines = [
+      "Timestamp,Actor,Action,Resource Type,Resource ID,IP Address,Details",
+      ...list.map((l) =>
+        [
+          csvCell(new Date(l.createdAt).toISOString()),
+          csvCell(l.actorName),
+          csvCell(l.action),
+          csvCell(l.resourceType),
+          csvCell(l.resourceId || ""),
+          csvCell(l.ipAddress || ""),
+          csvCell(l.details ? JSON.stringify(l.details) : ""),
+        ].join(",")
+      ),
+    ];
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="audit-logs-${req.auth!.workspaceCode}.csv"`);
+    res.send(lines.join("\n"));
+  } catch (err) {
+    console.error("Failed to export audit logs:", err);
+    res.status(500).json({ error: "Failed to export audit logs" });
   }
 });
 

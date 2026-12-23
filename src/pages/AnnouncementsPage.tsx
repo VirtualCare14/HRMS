@@ -114,52 +114,42 @@ export const AnnouncementsPage: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* Editorial Newsroom Broadsheet Masthead */}
-      <div className="bg-surface border border-border-subtle border-t-4 border-t-rose-600 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4 shadow-[0_8px_24px_-14px_rgba(225,29,72,0.2)]">
+      {/* Clean Announcements Header */}
+      <div className="bg-surface border border-border-subtle rounded-xl px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 font-mono text-[10px] font-bold uppercase tracking-widest text-rose-700">
-              Internal Dispatch
-            </span>
-            <span className="text-[11px] font-mono text-ink-muted tabular-nums">
-              {data.announcements.length} bulletins
-            </span>
-          </div>
-          <h1 className="text-2xl font-bold text-ink tracking-tight mt-2">
-            Company Announcements
-          </h1>
-          <p className="text-xs text-ink-muted mt-1">
-            Organization, department, and branch-targeted updates with verified read acknowledgements
+          <h1 className="text-2xl font-bold text-ink tracking-tight">Announcements</h1>
+          <p className="text-sm text-ink-muted mt-1">
+            {data.announcements.length} update{data.announcements.length === 1 ? "" : "s"} shared with your company.
           </p>
         </div>
         {hasPermission("announcements", "create") && (
           <button
             type="button"
             onClick={() => setOpen(true)}
-            className="btn-shine px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-rose-600 to-pink-600 hover:brightness-110 rounded-xl shadow-[0_6px_16px_-4px_rgba(225,29,72,0.45),inset_0_1px_0_rgba(255,255,255,0.28)] hover:-translate-y-0.5 transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="px-4 py-2 text-sm font-medium text-white bg-primary hover:bg-primary-hover rounded-lg inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
           >
-            <Plus className="w-3.5 h-3.5" /> Publish Announcement
+            <Plus className="w-4 h-4" aria-hidden="true" /> New Announcement
           </button>
         )}
       </div>
 
       {data.announcements.length === 0 ? (
         <EmptyState
-          title="No active announcements"
-          description="Published organization or department updates will appear here."
+          title="No announcements yet"
+          description="Company updates and important news will appear here once shared."
         />
       ) : (
         <div className="space-y-3">
           {data.announcements.map((a: any) => {
             const style = AUDIENCE_STYLES[a.audienceType] || {
-              bg: "bg-indigo-50 border-indigo-200/80 text-primary",
+              bg: "bg-orange-50 border-orange-200/80 text-primary",
               icon: Megaphone,
             };
             const AudIcon = style.icon;
             return (
               <article
                 key={a.id}
-                className="bg-surface border border-border-subtle border-l-4 border-l-rose-500 rounded-2xl p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-rose-300 transition-colors"
+                className="bg-surface border border-border-subtle rounded-xl p-5 hover:border-gray-300 transition-colors"
               >
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-3.5 max-w-3xl">

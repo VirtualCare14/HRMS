@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Building2, Globe, Lock, Mail } from "lucide-react";
+import { Lock, Mail } from "lucide-react";
 import { motion, useReducedMotion } from "motion/react";
 import { useAuth } from "../context/AuthContext.tsx";
 import { BrandLogoMark, WorkforceOrbitCard } from "../components/auth/WorkforceShowcase.tsx";
@@ -7,9 +7,6 @@ import { BrandLogoMark, WorkforceOrbitCard } from "../components/auth/WorkforceS
 export const LoginPage: React.FC = () => {
   const { loginWithCredentials, loginWithGoogle } = useAuth();
   const prefersReducedMotion = useReducedMotion();
-  const [loginMethod, setLoginMethod] = useState<"workspace_code" | "subdomain">("workspace_code");
-  const [workspaceCode, setWorkspaceCode] = useState("");
-  const [subdomain, setSubdomain] = useState("");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -22,10 +19,7 @@ export const LoginPage: React.FC = () => {
     setSubmitting(true);
     try {
       await loginWithCredentials({
-        loginMethod,
-        workspaceCode: loginMethod === "workspace_code" ? workspaceCode : undefined,
-        subdomain: loginMethod === "subdomain" ? subdomain : undefined,
-        identifier,
+        identifier: identifier.trim(),
         password,
       });
     } catch (err: any) {
@@ -54,62 +48,19 @@ export const LoginPage: React.FC = () => {
       transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
       className="min-h-screen lg:h-screen w-full grid grid-cols-1 lg:grid-cols-12 overflow-x-hidden lg:overflow-hidden bg-surface"
     >
-      <div className="relative lg:col-span-12 flex flex-col justify-center px-6 sm:px-12 lg:px-14 xl:px-20 py-6 bg-gradient-to-br from-[#FFFBF7] via-[#FAFAF9] to-[#FFF7ED] overflow-y-auto">
-        <motion.div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-28 -left-28 w-80 h-80 rounded-full bg-orange-400/15 blur-3xl"
-          animate={prefersReducedMotion ? undefined : { x: [0, 24, 0], y: [0, 16, 0] }}
-          transition={
-            prefersReducedMotion ? undefined : { duration: 12, repeat: Infinity, ease: "easeInOut" }
-          }
-        />
-        <motion.div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-24 -right-20 w-80 h-80 rounded-full bg-amber-400/15 blur-3xl"
-          animate={prefersReducedMotion ? undefined : { x: [0, -20, 0], y: [0, -16, 0] }}
-          transition={
-            prefersReducedMotion ? undefined : { duration: 14, repeat: Infinity, ease: "easeInOut" }
-          }
-        />
-
-        <div className="relative z-10 w-full max-w-xl mx-auto">
+      <div className="relative lg:col-span-12 flex flex-col justify-center px-6 sm:px-12 py-10 bg-canvas overflow-y-auto">
+        <div className="relative z-10 w-full max-w-lg mx-auto bg-surface border border-border-subtle rounded-2xl p-6 sm:p-8 shadow-sm">
           <BrandLogoMark />
 
-          <h1 className="mt-4 text-2xl font-bold tracking-tight text-ink text-balance">
-            Sign in to your organization workspace
+          <h1 className="mt-5 text-2xl font-bold tracking-tight text-ink text-balance">
+            Sign in to StrataHR
           </h1>
-          <p className="mt-1 text-xs sm:text-sm text-ink-muted">
-            Unified people operations, attendance, shift rosters, and leave workflows.
+          <p className="mt-1.5 text-sm text-ink-muted">
+            Enter your work email or mobile number to open your workspace.
           </p>
 
           <div className="mt-4">
             <WorkforceOrbitCard />
-          </div>
-
-          {/* Method Switcher */}
-          <div className="mt-4 inline-flex p-1 bg-surface-subtle rounded-xl border border-border-subtle">
-            <button
-              type="button"
-              onClick={() => setLoginMethod("workspace_code")}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
-                loginMethod === "workspace_code"
-                  ? "bg-primary text-white shadow-xs"
-                  : "text-ink-muted hover:text-ink"
-              }`}
-            >
-              Workspace Code
-            </button>
-            <button
-              type="button"
-              onClick={() => setLoginMethod("subdomain")}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
-                loginMethod === "subdomain"
-                  ? "bg-primary text-white shadow-xs"
-                  : "text-ink-muted hover:text-ink"
-              }`}
-            >
-              Subdomain Login
-            </button>
           </div>
 
           {error && (
@@ -118,47 +69,7 @@ export const LoginPage: React.FC = () => {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="mt-3.5 space-y-3">
-            {loginMethod === "workspace_code" ? (
-              <div>
-                <label className="block text-xs font-medium text-ink mb-1.5">
-                  Company Workspace Code
-                </label>
-                <div className="relative">
-                  <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    required
-                    value={workspaceCode}
-                    onChange={(e) => setWorkspaceCode(e.target.value.toUpperCase())}
-                    placeholder="Enter workspace code"
-                    className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-surface border border-border-subtle rounded-lg text-ink focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div>
-                <label className="block text-xs font-medium text-ink mb-1.5">
-                  Organization Subdomain
-                </label>
-                <div className="flex items-center">
-                  <div className="relative flex-1">
-                    <Globe className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                    <input
-                      type="text"
-                      required
-                      value={subdomain}
-                      onChange={(e) => setSubdomain(e.target.value.toLowerCase())}
-                      placeholder="your-company"
-                      className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-surface border border-border-subtle rounded-l-lg text-ink focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-                    />
-                  </div>
-                  <span className="px-3 py-2 text-xs font-mono text-ink-muted bg-surface-subtle border border-l-0 border-border-subtle rounded-r-lg">
-                    .hrms.com
-                  </span>
-                </div>
-              </div>
-            )}
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3">
 
             <div>
               <label className="block text-xs font-medium text-ink mb-1.5">
@@ -197,7 +108,7 @@ export const LoginPage: React.FC = () => {
               disabled={submitting}
               className="btn-shine w-full py-2.5 px-4 text-sm font-semibold text-white bg-gradient-to-r from-orange-600 via-orange-500 to-amber-500 hover:brightness-110 disabled:opacity-60 rounded-xl shadow-[0_8px_18px_-4px_rgba(234,88,12,0.5)] transition-all"
             >
-              {submitting ? "Signing in..." : "Sign in to Workspace"}
+              {submitting ? "Signing in..." : "Sign in"}
             </button>
           </form>
 

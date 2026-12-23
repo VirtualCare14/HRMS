@@ -425,19 +425,16 @@ export const HolidayCalendarView: React.FC<{
       {/* Right: Upcoming Countdown & Month Holiday Inspector */}
       <div className="xl:col-span-4 space-y-4">
         {/* Next Upcoming Holiday Spotlight */}
-        <div className="bg-gradient-to-br from-[#181210] via-[#2B170D] to-[#1E1B18] text-white border border-orange-500/35 rounded-2xl p-5 shadow-[0_14px_30px_-12px_rgba(234,88,12,0.35)]">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-orange-500/20 border border-orange-400/30 text-[10px] font-semibold uppercase tracking-wider text-orange-200">
-            <Sparkles className="w-3 h-3" />
-            Next Upcoming Holiday
-          </span>
+        <div className="bg-surface border border-border-subtle rounded-xl p-5">
+          <p className="text-xs font-medium text-primary">Next Upcoming Holiday</p>
           {nextUpcoming ? (
-            <div className="mt-3">
+            <div className="mt-2.5">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-lg font-bold text-white leading-snug">
+                  <h3 className="text-lg font-semibold text-ink leading-snug">
                     {nextUpcoming.name}
                   </h3>
-                  <p className="text-xs font-mono text-orange-200/90 mt-1">
+                  <p className="text-xs text-ink-muted mt-1">
                     {new Date(`${nextUpcoming.holidayDate}T12:00:00Z`).toLocaleDateString("en-US", {
                       weekday: "long",
                       month: "long",
@@ -446,30 +443,30 @@ export const HolidayCalendarView: React.FC<{
                     })}
                   </p>
                 </div>
-                <span className="px-2.5 py-1 rounded-xl bg-orange-500/25 border border-orange-400/40 font-mono text-xs font-bold text-orange-200 shrink-0 tabular-nums">
+                <span className="text-xs font-semibold text-primary shrink-0 tabular-nums">
                   {daysBetween(todayIso, nextUpcoming.holidayDate) === 0
                     ? "Today"
                     : `In ${daysBetween(todayIso, nextUpcoming.holidayDate)}d`}
                 </span>
               </div>
               {nextUpcoming.description && (
-                <p className="text-xs text-stone-300 mt-2.5 leading-relaxed">
+                <p className="text-sm text-ink-muted mt-2.5 leading-relaxed">
                   {nextUpcoming.description}
                 </p>
               )}
             </div>
           ) : (
-            <p className="mt-3 text-xs text-stone-300">
-              No upcoming holidays scheduled yet. Add a holiday to populate the countdown.
+            <p className="mt-2.5 text-sm text-ink-muted">
+              No upcoming holidays yet. Add a holiday to see the countdown here.
             </p>
           )}
         </div>
 
         {/* Selected Date / Month List Panel */}
-        <div className="bg-surface border border-border-subtle rounded-2xl overflow-hidden shadow-[0_2px_8px_rgba(15,23,42,0.04)]">
-          <div className="px-4 py-3.5 border-b border-border-subtle bg-gradient-to-r from-stone-50/90 via-white to-orange-50/30 flex items-center justify-between gap-2">
+        <div className="bg-surface border border-border-subtle rounded-xl overflow-hidden">
+          <div className="px-4 py-3.5 border-b border-border-subtle bg-gray-50 flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-ink">
+              <h3 className="text-sm font-semibold text-ink">
                 {selectedDayHolidays.length > 0
                   ? `Selected · ${selectedDate}`
                   : `${MONTH_NAMES[viewMonth]} Holidays`}

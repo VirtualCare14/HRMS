@@ -19,76 +19,25 @@ import { DEFAULT_ROLE_DEFINITIONS } from "../permissions.ts";
 import { adminAuth } from "../../lib/firebase-admin.ts";
 import {
   type AuthRequest,
+  checkLoginLockout,
+  clearLoginFailures,
+  recordLoginFailure,
   requireAuth,
   signAccessToken,
   signRefreshToken,
   verifyJwtToken,
 } from "../middleware/auth.ts";
+import { validatePasswordStrength } from "../services/domainLogic.ts";
 import { ensureSeeded as _devOnlySeed } from "../seed.ts";
 void _devOnlySeed;
 
 const router = Router();
 
-const REFRESH_COOKIE_NAME = "stratahr_refresh";
-const REFRESH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-function isHttpsRequest(req: import("express").Request): boolean {
-  if (req.secure) return true;
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
-  return typeof proto === "string" && proto.split(",")[0].trim().toLowerCase() === "https";
-}
-
-function setRefreshCookie(
-  res: import("express").Response,
-  req: import("express").Request,
-  refreshToken: string
-) {
-  res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isHttpsRequest(req),
-    path: "/api/auth",
-    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
-  });
-}
-
-function clearRefreshCookie(
-  res: import("express").Response,
-  req: import("express").Request
-) {
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isHttpsRequest(req),
-    path: "/api/auth",
-  });
-}
-
-function readCookie(req: import("express").Request, name: string): string | undefined {
-  const header = req.headers.cookie;
-  if (!header) return undefined;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    if (key === name) {
-      const val = part.slice(idx + 1).trim();
-      try {
-        return decodeURIComponent(val);
-      } catch {
-        return val;
-      }
-    }
-  }
-  return undefined;
-}
-
 const loginSchema = z.object({
-  loginMethod: z.enum(["workspace_code", "subdomain"]).default("workspace_code"),
+  loginMethod: z.enum(["credentials", "workspace_code", "subdomain"]).default("credentials"),
   workspaceCode: z.string().optional(),
   subdomain: z.string().optional(),
-  identifier: z.string().min(2, "Email or mobile is required"),
+  identifier: z.string().trim().min(2, "Email or mobile number is required"),
   password: z.string().min(4, "Password is required"),
 });
 
@@ -141,6 +90,11 @@ router.post("/setup", async (req, res) => {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid setup input" });
+    }
+
+    const strength = validatePasswordStrength(parsed.data.password);
+    if (!strength.ok) {
+      return res.status(400).json({ error: strength.error });
     }
 
     const cleanCode = parsed.data.workspaceCode.toUpperCase();
@@ -249,7 +203,7 @@ router.get("/workspaces", async (_req, res) => {
   }
 });
 
-// Credential login (Workspace Code OR Subdomain + Email/Mobile + Password)
+// Simple email/mobile + password login (maps user directly to their tenant; optional workspaceCode/subdomain still supported)
 router.post("/login", async (req, res) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
@@ -258,59 +212,142 @@ router.post("/login", async (req, res) => {
     }
 
     const { loginMethod, workspaceCode, subdomain, identifier, password } = parsed.data;
-    const cleanIdentifier = identifier.trim().toLowerCase();
-
-    let tenantRow;
-    if (loginMethod === "subdomain" && subdomain) {
-      const cleanSub = subdomain.trim().toLowerCase().replace(/\.hrms\.com$/i, "");
-      const [t] = await db
-        .select()
-        .from(tenants)
-        .where(eq(tenants.subdomain, cleanSub))
-        .limit(1);
-      tenantRow = t;
-    } else if (workspaceCode) {
-      const cleanCode = workspaceCode.trim().toUpperCase();
-      const [t] = await db
-        .select()
-        .from(tenants)
-        .where(eq(tenants.workspaceCode, cleanCode))
-        .limit(1);
-      tenantRow = t;
-    }
-
-    if (!tenantRow) {
-      return res.status(404).json({ error: "Workspace or organization subdomain not found." });
-    }
-
-    if (tenantRow.status !== "active") {
-      return res.status(403).json({ error: "This organization workspace is currently suspended." });
-    }
-
-    const [userRow] = await db
-      .select()
-      .from(users)
-      .where(
-        and(
-          eq(users.tenantId, tenantRow.id),
-          or(eq(users.email, cleanIdentifier), eq(users.mobile, identifier.trim()))
-        )
-      )
-      .limit(1);
-
+    const rawIdentifier = identifier.trim();
+    const cleanIdentifier = rawIdentifier.toLowerCase();
     const ipAddress = req.ip || "127.0.0.1";
     const userAgent = req.headers["user-agent"] || "Browser";
 
-    if (!userRow || !userRow.passwordHash) {
-      await db.insert(loginHistory).values({
-        tenantId: tenantRow.id,
-        email: cleanIdentifier,
-        method: loginMethod === "subdomain" ? "subdomain_credentials" : "workspace_credentials",
-        status: "failed",
-        ipAddress,
-        userAgent,
-      });
+    let tenantRow: typeof tenants.$inferSelect | undefined;
+    let userRow: typeof users.$inferSelect | undefined;
+    let lockKey = `global:${cleanIdentifier}`;
+    let methodLabel = "credentials";
+
+    const explicitSubdomain =
+      loginMethod === "subdomain" && subdomain ? subdomain.trim().toLowerCase().replace(/\.hrms\.com$/i, "") : "";
+    const explicitCode =
+      (loginMethod === "workspace_code" || (!explicitSubdomain && workspaceCode?.trim())) && workspaceCode
+        ? workspaceCode.trim().toUpperCase()
+        : "";
+
+    if (explicitSubdomain || explicitCode) {
+      // Legacy explicit workspace resolution (kept for backward compatibility)
+      methodLabel = explicitSubdomain ? "subdomain_credentials" : "workspace_credentials";
+      const [t] = await db
+        .select()
+        .from(tenants)
+        .where(
+          explicitSubdomain
+            ? eq(tenants.subdomain, explicitSubdomain)
+            : eq(tenants.workspaceCode, explicitCode)
+        )
+        .limit(1);
+      tenantRow = t;
+
+      if (!tenantRow) {
+        return res.status(404).json({ error: "Workspace or organization subdomain not found." });
+      }
+
+      lockKey = `${tenantRow.id}:${cleanIdentifier}`;
+      const lockStatus = checkLoginLockout(lockKey);
+      if (lockStatus.locked) {
+        res.setHeader("Retry-After", String(lockStatus.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed sign-in attempts. Account temporarily locked. Please try again later.",
+          code: "ACCOUNT_LOCKED",
+          retryAfterSeconds: lockStatus.retryAfterSeconds,
+        });
+      }
+
+      const [u] = await db
+        .select()
+        .from(users)
+        .where(
+          and(
+            eq(users.tenantId, tenantRow.id),
+            or(sql`LOWER(TRIM(${users.email})) = ${cleanIdentifier}`, eq(users.mobile, rawIdentifier))
+          )
+        )
+        .limit(1);
+      userRow = u;
+    } else {
+      // Direct username (email/mobile) + password login with automatic tenant mapping
+      const globalLock = checkLoginLockout(lockKey);
+      if (globalLock.locked) {
+        res.setHeader("Retry-After", String(globalLock.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed sign-in attempts. Account temporarily locked. Please try again later.",
+          code: "ACCOUNT_LOCKED",
+          retryAfterSeconds: globalLock.retryAfterSeconds,
+        });
+      }
+
+      const matches = await db
+        .select()
+        .from(users)
+        .where(or(sql`LOWER(TRIM(${users.email})) = ${cleanIdentifier}`, eq(users.mobile, rawIdentifier)))
+        .limit(2);
+
+      if (matches.length > 1) {
+        return res.status(409).json({
+          error: "Multiple accounts match this email or mobile number. Please contact Super Admin.",
+        });
+      }
+
+      userRow = matches[0];
+      if (userRow) {
+        lockKey = `${userRow.tenantId}:${cleanIdentifier}`;
+        const tenantLock = checkLoginLockout(lockKey);
+        if (tenantLock.locked) {
+          res.setHeader("Retry-After", String(tenantLock.retryAfterSeconds));
+          return res.status(429).json({
+            error: "Too many failed sign-in attempts. Account temporarily locked. Please try again later.",
+            code: "ACCOUNT_LOCKED",
+            retryAfterSeconds: tenantLock.retryAfterSeconds,
+          });
+        }
+        const [t] = await db
+          .select()
+          .from(tenants)
+          .where(eq(tenants.id, userRow.tenantId))
+          .limit(1);
+        tenantRow = t;
+      }
+    }
+
+    if (!userRow || !userRow.passwordHash || !tenantRow) {
+      const failure = recordLoginFailure(lockKey);
+      if (tenantRow) {
+        await db.insert(loginHistory).values({
+          tenantId: tenantRow.id,
+          email: cleanIdentifier,
+          method: methodLabel,
+          status: "failed",
+          ipAddress,
+          userAgent,
+        });
+      }
+      if (failure.locked) {
+        res.setHeader("Retry-After", String(failure.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed sign-in attempts. Account temporarily locked. Please try again later.",
+          code: "ACCOUNT_LOCKED",
+          retryAfterSeconds: failure.retryAfterSeconds,
+        });
+      }
       return res.status(401).json({ error: "Invalid email/mobile or password." });
+    }
+
+    const [platformAdminRow] = await db
+      .select({ id: platformAdmins.id, role: platformAdmins.role })
+      .from(platformAdmins)
+      .where(and(eq(platformAdmins.userId, userRow.id), eq(platformAdmins.isActive, true)))
+      .limit(1);
+    const isPlatformAdmin = Boolean(platformAdminRow);
+
+    if (!isPlatformAdmin && tenantRow.status !== "active") {
+      return res.status(403).json({
+        error: "This organization is currently disabled. Please contact Super Admin.",
+      });
     }
 
     if (!userRow.isActive) {
@@ -319,17 +356,29 @@ router.post("/login", async (req, res) => {
 
     const passwordValid = await bcrypt.compare(password, userRow.passwordHash);
     if (!passwordValid) {
+      const failure = recordLoginFailure(lockKey);
       await db.insert(loginHistory).values({
         userId: userRow.id,
         tenantId: tenantRow.id,
         email: userRow.email,
-        method: loginMethod === "subdomain" ? "subdomain_credentials" : "workspace_credentials",
+        method: methodLabel,
         status: "failed",
         ipAddress,
         userAgent,
       });
+      if (failure.locked) {
+        res.setHeader("Retry-After", String(failure.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed sign-in attempts. Account temporarily locked. Please try again later.",
+          code: "ACCOUNT_LOCKED",
+          retryAfterSeconds: failure.retryAfterSeconds,
+        });
+      }
       return res.status(401).json({ error: "Invalid email/mobile or password." });
     }
+
+    clearLoginFailures(lockKey);
+    clearLoginFailures(`global:${cleanIdentifier}`);
 
     const tokenId = crypto.randomUUID();
     const accessToken = signAccessToken({
@@ -364,7 +413,7 @@ router.post("/login", async (req, res) => {
       userId: userRow.id,
       tenantId: tenantRow.id,
       email: userRow.email,
-      method: loginMethod === "subdomain" ? "subdomain_credentials" : "workspace_credentials",
+      method: methodLabel,
       status: "success",
       ipAddress,
       userAgent,
@@ -382,8 +431,6 @@ router.post("/login", async (req, res) => {
       .where(and(eq(employees.tenantId, tenantRow.id), eq(employees.userId, userRow.id)))
       .limit(1);
 
-    setRefreshCookie(res, req, refreshToken);
-
     res.json({
       accessToken,
       refreshToken,
@@ -394,6 +441,7 @@ router.post("/login", async (req, res) => {
         avatarUrl: empRow?.avatarUrl || userRow.avatarUrl,
         roleName: roleRow?.name,
         roleSlug: roleRow?.slug,
+        isPlatformAdmin,
         tenantId: tenantRow.id,
         tenantName: tenantRow.name,
         workspaceCode: tenantRow.workspaceCode,
@@ -457,14 +505,12 @@ router.post("/google-session", async (req, res) => {
 // Refresh JWT access token
 router.post("/refresh", async (req, res) => {
   try {
-    const bodyToken = (req.body as { refreshToken?: string } | undefined)?.refreshToken;
-    const refreshToken = bodyToken || readCookie(req, REFRESH_COOKIE_NAME);
+    const { refreshToken } = req.body as { refreshToken?: string };
     if (!refreshToken) {
-      return res.status(401).json({ error: "Refresh token required" });
+      return res.status(400).json({ error: "Refresh token required" });
     }
     const decoded = verifyJwtToken(refreshToken);
     if (decoded.type !== "refresh") {
-      clearRefreshCookie(res, req);
       return res.status(401).json({ error: "Invalid refresh token type" });
     }
     const [session] = await db
@@ -474,7 +520,6 @@ router.post("/refresh", async (req, res) => {
       .limit(1);
 
     if (!session || session.revokedAt || new Date(session.expiresAt) < new Date()) {
-      clearRefreshCookie(res, req);
       return res.status(401).json({ error: "Refresh session expired or revoked" });
     }
 
@@ -485,7 +530,6 @@ router.post("/refresh", async (req, res) => {
     });
     res.json({ accessToken });
   } catch {
-    clearRefreshCookie(res, req);
     res.status(401).json({ error: "Invalid refresh token" });
   }
 });
@@ -500,14 +544,33 @@ router.get("/me", requireAuth, async (req: AuthRequest, res) => {
             name: tenants.name,
             workspaceCode: tenants.workspaceCode,
             subdomain: tenants.subdomain,
+            status: tenants.status,
             isDemo: tenants.isDemo,
           })
           .from(tenants)
       : [];
 
+    const tenantBranchRows = await db
+      .select({
+        id: branches.id,
+        name: branches.name,
+        code: branches.code,
+        city: branches.city,
+        country: branches.country,
+        isHeadquarters: branches.isHeadquarters,
+        managerUserId: branches.managerUserId,
+      })
+      .from(branches)
+      .where(eq(branches.tenantId, req.auth!.tenantId));
+
+    const availableBranches = req.auth!.isBranchScoped
+      ? tenantBranchRows.filter((b) => req.auth!.managedBranchIds.includes(b.id))
+      : tenantBranchRows;
+
     res.json({
       auth: req.auth,
       availableTenants,
+      availableBranches,
     });
   } catch (err) {
     console.error("Failed to load auth profile:", err);
@@ -609,8 +672,6 @@ router.post("/change-password", requireAuth, async (req: AuthRequest, res) => {
       });
     });
 
-    setRefreshCookie(res, req, refreshToken);
-
     res.json({
       ok: true,
       accessToken,
@@ -698,10 +759,16 @@ router.post("/platform-admin/bootstrap", async (req, res) => {
     }
 
     const tempPassword = parsed.data.password || process.env.PLATFORM_ADMIN_TEMP_PASSWORD?.trim();
-    if (!parsed.data.userId && (!tempPassword || tempPassword.length < 8)) {
-      return res.status(400).json({
-        error: "A temporary password (min 8 characters) is required via payload or PLATFORM_ADMIN_TEMP_PASSWORD.",
-      });
+    if (!parsed.data.userId) {
+      if (!tempPassword) {
+        return res.status(400).json({
+          error: "A strong temporary password is required via payload or PLATFORM_ADMIN_TEMP_PASSWORD.",
+        });
+      }
+      const pwCheck = validatePasswordStrength(tempPassword);
+      if (!pwCheck.ok) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
     }
 
     const result = await db.transaction(async (tx) => {
@@ -877,13 +944,44 @@ router.post("/logout", requireAuth, async (req: AuthRequest, res) => {
       await db
         .update(userSessions)
         .set({ revokedAt: new Date() })
-        .where(eq(userSessions.tokenId, req.auth.tokenId));
+        .where(
+          and(
+            eq(userSessions.tokenId, req.auth.tokenId),
+            eq(userSessions.userId, req.auth.userId)
+          )
+        );
     }
-    clearRefreshCookie(res, req);
     res.json({ ok: true });
   } catch (err) {
     console.error("Logout failed:", err);
     res.status(500).json({ error: "Failed to revoke session" });
+  }
+});
+
+// Logout / revoke all active sessions for current user
+router.post("/logout-all", requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await db.transaction(async (tx) => {
+      await tx
+        .update(userSessions)
+        .set({ revokedAt: new Date() })
+        .where(eq(userSessions.userId, req.auth!.userId));
+
+      await tx.insert(auditLogs).values({
+        tenantId: req.auth!.tenantId,
+        actorUserId: req.auth!.userId,
+        actorName: req.auth!.fullName,
+        action: "user.sessions_revoked_all",
+        resourceType: "user_session",
+        resourceId: String(req.auth!.userId),
+        details: { outcome: "success" },
+        ipAddress: req.ip || "127.0.0.1",
+      });
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("Logout all failed:", err);
+    res.status(500).json({ error: "Failed to revoke all sessions" });
   }
 });
 

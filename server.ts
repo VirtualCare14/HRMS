@@ -2,32 +2,120 @@ import "dotenv/config";
 import express from "express";
 import http from "http";
 import path from "path";
+import { pathToFileURL } from "node:url";
 import { Server as SocketIOServer } from "socket.io";
 import { createServer as createViteServer } from "vite";
-import { apiRateLimit, authenticateBearerToken, type AuthContext } from "./src/server/middleware/auth.ts";
+import { checkDatabaseHealth, ensureDatabaseInitialized } from "./src/db/index.ts";
+import {
+  apiRateLimit,
+  authenticateBearerToken,
+  requireAuth,
+  requirePlatformAdmin,
+  type AuthContext,
+} from "./src/server/middleware/auth.ts";
+import {
+  centralizedErrorHandler,
+  getMetricsSnapshot,
+  requestObservability,
+  safeCors,
+  securityHeaders,
+} from "./src/server/middleware/observability.ts";
 import { setSocketServer } from "./src/server/services/realtime.ts";
 import authRoutes from "./src/server/routes/auth.ts";
 import rolesRoutes from "./src/server/routes/roles.ts";
 import organizationRoutes from "./src/server/routes/organization.ts";
 import employeesRoutes from "./src/server/routes/employees.ts";
 import attendanceRoutes from "./src/server/routes/attendance.ts";
+import faceAttendanceRoutes from "./src/server/routes/faceAttendance.ts";
 import shiftsRoutes from "./src/server/routes/shifts.ts";
 import leaveRoutes from "./src/server/routes/leave.ts";
 import communicationRoutes from "./src/server/routes/communication.ts";
 import dashboardRoutes from "./src/server/routes/dashboard.ts";
 import docsRoutes from "./src/server/routes/docs.ts";
 import platformRoutes from "./src/server/routes/platform.ts";
+import projectsRoutes from "./src/server/routes/projects.ts";
+import essRoutes from "./src/server/routes/ess.ts";
+import mssRoutes from "./src/server/routes/mss.ts";
+import orgHierarchyRoutes from "./src/server/routes/orgHierarchy.ts";
 
-async function startServer() {
+function resolveAllowedOrigins(): string[] {
+  return (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function createApp() {
   const app = express();
-  app.set("trust proxy", 1);
-  const server = http.createServer(app);
-  const PORT = Number(process.env.PORT || 3000);
+  app.disable("x-powered-by");
 
-  // Socket.IO for real-time tenant & user notifications
+  // Core security & observability middleware
+  app.use(securityHeaders);
+  app.use(requestObservability);
+  app.use("/api", safeCors);
+  app.use(express.json({ limit: "2mb" }));
+  app.use(express.urlencoded({ extended: false, limit: "256kb" }));
+
+  // Rate limiting (stricter bucket on login/bootstrap endpoints)
+  app.use("/api/auth/login", apiRateLimit(30, 60_000, "auth-login"));
+  app.use("/api/auth/platform-admin/bootstrap", apiRateLimit(10, 60_000, "auth-bootstrap"));
+  app.use("/api", apiRateLimit(240, 60_000, "api"));
+
+  // Modular Monolith API Routes
+  app.use("/api/auth", authRoutes);
+  app.use("/api/access", rolesRoutes);
+  app.use("/api/organization", organizationRoutes);
+  app.use("/api/org-hierarchy", orgHierarchyRoutes);
+  app.use("/api/employees", employeesRoutes);
+  app.use("/api/attendance/face", faceAttendanceRoutes);
+  app.use("/api/attendance", attendanceRoutes);
+  app.use("/api/shifts", shiftsRoutes);
+  app.use("/api/leave", leaveRoutes);
+  app.use("/api/projects", projectsRoutes);
+  app.use("/api/ess", essRoutes);
+  app.use("/api/mss", mssRoutes);
+  app.use("/api/communication", communicationRoutes);
+  app.use("/api/dashboard", dashboardRoutes);
+  app.use("/api/platform", platformRoutes);
+  app.use("/api", docsRoutes);
+
+  // Health / readiness probe
+  app.get("/api/health", async (_req, res) => {
+    const dbStatus = await checkDatabaseHealth();
+    const statusCode = dbStatus.ok ? 200 : 503;
+    res.status(statusCode).json({
+      status: dbStatus.ok ? "ok" : "degraded",
+      service: "StrataHR Modular Monolith",
+      uptimeSeconds: Math.floor(process.uptime()),
+      database: dbStatus,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Operational metrics (restricted to Platform Super Admin)
+  app.get("/api/metrics", requireAuth, requirePlatformAdmin, (_req, res) => {
+    res.json(getMetricsSnapshot());
+  });
+
+  // Centralized error handler for API routes
+  app.use("/api", centralizedErrorHandler);
+
+  return app;
+}
+
+export function attachSocketServer(server: http.Server): SocketIOServer {
+  const allowedOrigins = resolveAllowedOrigins();
   const io = new SocketIOServer(server, {
     path: "/socket.io",
-    cors: { origin: "*" },
+    cors: {
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        if (process.env.NODE_ENV !== "production") return callback(null, true);
+        return callback(new Error("Origin not allowed by CORS policy"));
+      },
+      credentials: true,
+    },
   });
   setSocketServer(io);
 
@@ -101,25 +189,17 @@ async function startServer() {
     );
   });
 
-  app.use(express.json({ limit: "2mb" }));
-  app.use("/api", apiRateLimit(240, 60_000));
+  return io;
+}
 
-  // Modular Monolith API Routes
-  app.use("/api/auth", authRoutes);
-  app.use("/api/access", rolesRoutes);
-  app.use("/api/organization", organizationRoutes);
-  app.use("/api/employees", employeesRoutes);
-  app.use("/api/attendance", attendanceRoutes);
-  app.use("/api/shifts", shiftsRoutes);
-  app.use("/api/leave", leaveRoutes);
-  app.use("/api/communication", communicationRoutes);
-  app.use("/api/dashboard", dashboardRoutes);
-  app.use("/api/platform", platformRoutes);
-  app.use("/api", docsRoutes);
+async function startServer() {
+  await ensureDatabaseInitialized();
 
-  app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok", service: "StrataHR Modular Monolith" });
-  });
+  const app = createApp();
+  const server = http.createServer(app);
+  const PORT = Number(process.env.PORT || 3000);
+
+  attachSocketServer(server);
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -140,7 +220,14 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error("Failed to start StrataHR server:", err);
-  process.exit(1);
-});
+const isMainEntry =
+  process.env.SKIP_SERVER_START !== "true" &&
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error("Failed to start StrataHR server:", err);
+    process.exit(1);
+  });
+}

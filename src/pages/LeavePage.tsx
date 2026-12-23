@@ -226,33 +226,21 @@ export const LeavePage: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* Calm Botanical Time-Off Header */}
-      <div className="bg-gradient-to-r from-[#F0FDFA] via-[#ECFDF5] to-[#F0F9FF] border border-teal-200/80 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4 shadow-[0_8px_24px_-12px_rgba(13,148,136,0.16)]">
+      {/* Clean Leave Header */}
+      <div className="bg-surface border border-border-subtle rounded-xl px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-teal-100/90 text-teal-800 text-[10px] font-bold uppercase tracking-wider">
-            <CalendarDays className="w-3 h-3" />
-            Time Off & Accruals
-          </span>
-          <h1 className="text-2xl font-bold text-ink tracking-tight mt-1.5">Leave Management</h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-teal-900/75 tabular-nums">
-            <span className="px-2 py-0.5 rounded-full bg-white border border-amber-200 text-amber-800 font-medium">
-              {pendingCount} pending
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700 font-medium">
-              {approvedCount} approved
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-white border border-teal-200 text-teal-700 font-medium">
-              {upcomingLeaves.length} upcoming
-            </span>
-          </div>
+          <h1 className="text-2xl font-bold text-ink tracking-tight">Leave</h1>
+          <p className="mt-1 text-sm text-ink-muted tabular-nums">
+            {pendingCount} waiting approval · {approvedCount} approved · {upcomingLeaves.length} upcoming
+          </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={() => setApplyOpen(true)}
-            className="px-4 py-2 text-xs font-semibold text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 rounded-full transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-2xs"
+            className="px-4 py-2 text-sm font-medium text-white bg-primary hover:bg-primary-hover rounded-lg inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
           >
-            <Plus className="w-3.5 h-3.5 text-teal-600" /> Apply Leave
+            <Plus className="w-4 h-4" aria-hidden="true" /> Apply Leave
           </button>
           {hasPermission("leave", "create") && (
             <button
@@ -300,10 +288,10 @@ export const LeavePage: React.FC<{
 
       <SectionTabs
         tabs={[
-          { key: "requests", label: "Requests & Approvals", count: pendingCount },
-          { key: "calendar", label: "Leave Calendar", count: upcomingLeaves.length },
-          { key: "policies", label: "Leave Policies & Types", count: data.leaveTypes.length },
-          { key: "balances", label: "Employee Balances" },
+          { key: "requests", label: "Requests", count: pendingCount },
+          { key: "calendar", label: "Calendar", count: upcomingLeaves.length },
+          { key: "policies", label: "Leave Types", count: data.leaveTypes.length },
+          { key: "balances", label: "Leave Balance" },
         ]}
         activeKey={tab}
         onChange={(k) => setTab(k as any)}

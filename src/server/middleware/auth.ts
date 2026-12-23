@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { and, eq, isNull } from "drizzle-orm";
 import { adminAuth } from "../../lib/firebase-admin.ts";
 import { db } from "../../db/index.ts";
 import {
+  branches,
   employees,
   platformAdmins,
   roles,
@@ -15,6 +17,8 @@ import {
 } from "../../db/schema.ts";
 import { hasModulePermission } from "../permissions.ts";
 
+let ephemeralDevJwtSecret: string | null = null;
+
 function resolveJwtSecret(): string {
   const configured = process.env.JWT_SECRET?.trim();
   if (configured) {
@@ -23,7 +27,10 @@ function resolveJwtSecret(): string {
   if (process.env.NODE_ENV === "production") {
     throw new Error("FATAL: JWT_SECRET environment variable must be set in production.");
   }
-  return "stratahr-enterprise-jwt-secret-key-2026";
+  if (!ephemeralDevJwtSecret) {
+    ephemeralDevJwtSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return ephemeralDevJwtSecret;
 }
 
 const JWT_SECRET = resolveJwtSecret();
@@ -46,6 +53,9 @@ export interface AuthContext {
   mustChangePassword: boolean;
   permissions: PermissionsMap;
   employeeId: number | null;
+  managedBranchIds: number[];
+  activeBranchId: number | null;
+  isBranchScoped: boolean;
   tokenId?: string;
 }
 
@@ -101,8 +111,33 @@ export function resolveAccessScope(auth: AuthContext): AccessScope {
 }
 
 export function isTenantWideScope(auth: AuthContext): boolean {
+  if (auth.isBranchScoped) return false;
   const scope = resolveAccessScope(auth);
   return scope === "platform" || scope === "tenant_admin" || scope === "tenant_hr";
+}
+
+/**
+ * Returns the effective set of branch IDs allowed for the current request,
+ * or null if the user is viewing ALL branches in the tenant.
+ */
+export function resolveAllowedBranchIds(auth: AuthContext): number[] | null {
+  if (auth.activeBranchId !== null) {
+    return [auth.activeBranchId];
+  }
+  if (auth.isBranchScoped) {
+    return auth.managedBranchIds;
+  }
+  return null;
+}
+
+export function isBranchAllowedForAuth(
+  auth: AuthContext,
+  branchId: number | null | undefined,
+): boolean {
+  const allowed = resolveAllowedBranchIds(auth);
+  if (allowed === null) return true;
+  if (!branchId) return false;
+  return allowed.includes(branchId);
 }
 
 export const PRIVILEGED_ASSIGNMENT_SLUGS = new Set([
@@ -163,13 +198,20 @@ export function verifyJwtToken(token: string): {
   };
 }
 
-// Simple in-memory sliding window rate limiter
+// Simple in-memory sliding window rate limiter with stale bucket cleanup
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-export function apiRateLimit(maxRequests = 120, windowMs = 60_000) {
+export function apiRateLimit(maxRequests = 120, windowMs = 60_000, bucketName?: string) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.ip || "unknown"}:${req.path.startsWith("/api/auth") ? "auth" : "api"}`;
     const now = Date.now();
+    if (rateBuckets.size > 5000) {
+      for (const [k, b] of rateBuckets.entries()) {
+        if (b.resetAt < now) rateBuckets.delete(k);
+      }
+    }
+    const urlPath = (req.originalUrl || req.path || "").split("?")[0];
+    const scope = bucketName || (urlPath.startsWith("/api/auth") ? "auth" : "api");
+    const key = `${req.ip || "unknown"}:${scope}`;
     const bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt < now) {
       rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -177,12 +219,95 @@ export function apiRateLimit(maxRequests = 120, windowMs = 60_000) {
     }
     bucket.count += 1;
     if (bucket.count > maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
       return res.status(429).json({
         error: "Rate limit exceeded. Please wait a moment before trying again.",
+        retryAfterSeconds: retryAfterSec,
       });
     }
     next();
   };
+}
+
+// Account lockout tracker for repeated failed sign-in attempts
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_LOCKOUT_MS = 15 * 60_000;
+
+interface LoginFailureState {
+  failures: number;
+  windowEndsAt: number;
+  lockedUntil: number;
+}
+
+const loginFailures = new Map<string, LoginFailureState>();
+
+function normalizeLockKey(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+export function checkLoginLockout(key: string): {
+  locked: boolean;
+  retryAfterSeconds: number;
+} {
+  const norm = normalizeLockKey(key);
+  const now = Date.now();
+  const state = loginFailures.get(norm);
+  if (!state) return { locked: false, retryAfterSeconds: 0 };
+  if (state.lockedUntil > now) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(1, Math.ceil((state.lockedUntil - now) / 1000)),
+    };
+  }
+  if (state.windowEndsAt <= now) {
+    loginFailures.delete(norm);
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+export function recordLoginFailure(key: string): {
+  locked: boolean;
+  attemptsRemaining: number;
+  retryAfterSeconds: number;
+} {
+  const norm = normalizeLockKey(key);
+  const now = Date.now();
+  if (loginFailures.size > 5000) {
+    for (const [k, s] of loginFailures.entries()) {
+      if (s.lockedUntil < now && s.windowEndsAt < now) loginFailures.delete(k);
+    }
+  }
+  let state = loginFailures.get(norm);
+  if (!state || (state.windowEndsAt <= now && state.lockedUntil <= now)) {
+    state = { failures: 0, windowEndsAt: now + LOGIN_WINDOW_MS, lockedUntil: 0 };
+  }
+  state.failures += 1;
+  if (state.failures >= LOGIN_MAX_FAILURES) {
+    state.lockedUntil = now + LOGIN_LOCKOUT_MS;
+    loginFailures.set(norm, state);
+    return {
+      locked: true,
+      attemptsRemaining: 0,
+      retryAfterSeconds: Math.ceil(LOGIN_LOCKOUT_MS / 1000),
+    };
+  }
+  loginFailures.set(norm, state);
+  return {
+    locked: false,
+    attemptsRemaining: Math.max(0, LOGIN_MAX_FAILURES - state.failures),
+    retryAfterSeconds: 0,
+  };
+}
+
+export function clearLoginFailures(key: string): void {
+  loginFailures.delete(normalizeLockKey(key));
+}
+
+export function clearLoginLockoutStateForTests(): void {
+  loginFailures.clear();
+  rateBuckets.clear();
 }
 
 /**
@@ -191,7 +316,8 @@ export function apiRateLimit(maxRequests = 120, windowMs = 60_000) {
  */
 export async function authenticateBearerToken(
   token: string,
-  requestedTenantHeader?: string | string[]
+  requestedTenantHeader?: string | string[],
+  requestedBranchHeader?: string | string[]
 ): Promise<{ ok: true; auth: AuthContext } | { ok: false; status: number; error: string }> {
   try {
     let resolvedUser: typeof users.$inferSelect | undefined;
@@ -312,8 +438,12 @@ export async function authenticateBearerToken(
       .where(eq(tenants.id, effectiveTenantId))
       .limit(1);
 
-    if (!tenant || tenant.status !== "active") {
-      return { ok: false, status: 403, error: "Workspace tenant is inactive or missing." };
+    if (!tenant) {
+      return { ok: false, status: 404, error: "Workspace tenant not found." };
+    }
+
+    if (!isPlatformAdmin && tenant.status !== "active") {
+      return { ok: false, status: 403, error: "Workspace tenant is inactive or suspended." };
     }
 
     const [emp] = await db
@@ -326,6 +456,58 @@ export async function authenticateBearerToken(
         )
       )
       .limit(1);
+
+    const managedBranchRows = await db
+      .select({ id: branches.id })
+      .from(branches)
+      .where(
+        and(
+          eq(branches.tenantId, effectiveTenantId),
+          eq(branches.managerUserId, resolvedUser.id)
+        )
+      );
+    const managedBranchIds = managedBranchRows.map((b) => b.id);
+
+    const isOrgWide =
+      isPlatformAdmin ||
+      TRUSTED_TENANT_ADMIN_SLUGS.has(role.slug) ||
+      TRUSTED_TENANT_HR_SLUGS.has(role.slug);
+    const isBranchScoped =
+      !isOrgWide && (role.slug === "branch_manager" || managedBranchIds.length > 0);
+
+    let activeBranchId: number | null = null;
+    const rawBranchHeader = Array.isArray(requestedBranchHeader)
+      ? requestedBranchHeader[0]
+      : requestedBranchHeader;
+    if (rawBranchHeader !== undefined && String(rawBranchHeader).trim() !== "") {
+      const parsedBranchId = Number(String(rawBranchHeader).trim());
+      if (!Number.isInteger(parsedBranchId) || parsedBranchId <= 0) {
+        return { ok: false, status: 400, error: "Invalid x-branch-id header." };
+      }
+      const [branchRow] = await db
+        .select({ id: branches.id })
+        .from(branches)
+        .where(
+          and(
+            eq(branches.id, parsedBranchId),
+            eq(branches.tenantId, effectiveTenantId)
+          )
+        )
+        .limit(1);
+      if (!branchRow) {
+        return { ok: false, status: 404, error: "Branch not found in this organization." };
+      }
+      if (isBranchScoped && !managedBranchIds.includes(parsedBranchId)) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Forbidden: You do not have access to manage this branch.",
+        };
+      }
+      activeBranchId = parsedBranchId;
+    } else if (isBranchScoped && managedBranchIds.length === 1) {
+      activeBranchId = managedBranchIds[0];
+    }
 
     return {
       ok: true,
@@ -347,6 +529,9 @@ export async function authenticateBearerToken(
         mustChangePassword: Boolean(resolvedUser.mustChangePassword),
         permissions: role.permissions,
         employeeId: emp?.id ?? null,
+        managedBranchIds,
+        activeBranchId,
+        isBranchScoped,
         tokenId,
       },
     };
@@ -371,7 +556,11 @@ export async function requireAuth(
     return res.status(401).json({ error: "Unauthorized: Empty token" });
   }
 
-  const verified = await authenticateBearerToken(token, req.headers["x-tenant-id"]);
+  const verified = await authenticateBearerToken(
+    token,
+    req.headers["x-tenant-id"],
+    req.headers["x-branch-id"]
+  );
   if (!verified.ok) {
     return res.status(verified.status).json({ error: verified.error });
   }

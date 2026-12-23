@@ -15,20 +15,19 @@ import {
   requireAuth,
   requirePermission,
   resolveAccessScope,
+  resolveAllowedBranchIds,
 } from "../middleware/auth.ts";
 import { createAndEmitNotification, recordAuditLog } from "../services/realtime.ts";
+import { idempotencyGuard } from "../middleware/observability.ts";
+import {
+  computeAvailableLeaveBalance,
+  countLeaveDays,
+  hasLeaveOverlap,
+  parsePositiveInt,
+} from "../services/domainLogic.ts";
 
 const router = Router();
 router.use(requireAuth);
-
-function countLeaveDays(startDate: string, endDate: string, isHalfDay: boolean): number {
-  if (isHalfDay) return 0.5;
-  const start = new Date(`${startDate}T00:00:00Z`);
-  const end = new Date(`${endDate}T00:00:00Z`);
-  if (end < start) return 0;
-  const diffDays = Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-  return Math.max(1, diffDays);
-}
 
 export async function ensureDefaultLeaveTypes(tenantId: number, empList: Array<{ id: number }>) {
   const existing = await db
@@ -123,21 +122,25 @@ router.get("/", async (req: AuthRequest, res) => {
     const deptMap = Object.fromEntries(deptList.map((d) => [d.id, d.name]));
 
     const scope = resolveAccessScope(req.auth!);
-    const canViewAll = isTenantWideScope(req.auth!);
-    const managerScoped = scope === "manager_mss";
+    const isBranchMgr = req.auth!.isBranchScoped;
+    const allowedBranchIds = resolveAllowedBranchIds(req.auth!);
+    const canViewAll = isTenantWideScope(req.auth!) && allowedBranchIds === null;
+    const managerScoped = scope === "manager_mss" && !isBranchMgr;
     const managerEmpId = req.auth!.employeeId;
+
+    const isEmpVisible = (empId: number) => {
+      if (canViewAll) return true;
+      const emp = empMap[empId];
+      if (allowedBranchIds !== null) {
+        return Boolean(emp && emp.branchId !== null && allowedBranchIds.includes(emp.branchId));
+      }
+      if (!managerEmpId) return false;
+      return empId === managerEmpId || Boolean(managerScoped && emp?.reportingManagerId === managerEmpId);
+    };
 
     const visibleRequests = canViewAll
       ? requests
-      : managerEmpId
-      ? requests.filter((r) => {
-          const emp = empMap[r.employeeId];
-          return (
-            r.employeeId === managerEmpId ||
-            (managerScoped && emp?.reportingManagerId === managerEmpId)
-          );
-        })
-      : [];
+      : requests.filter((r) => isEmpVisible(r.employeeId));
 
     const enrichedRequests = visibleRequests.map((r) => {
       const emp = empMap[r.employeeId];
@@ -155,15 +158,7 @@ router.get("/", async (req: AuthRequest, res) => {
 
     const visibleBalances = canViewAll
       ? balances
-      : managerEmpId
-      ? balances.filter((b) => {
-          const emp = empMap[b.employeeId];
-          return (
-            b.employeeId === managerEmpId ||
-            (managerScoped && emp?.reportingManagerId === managerEmpId)
-          );
-        })
-      : [];
+      : balances.filter((b) => isEmpVisible(b.employeeId));
 
     const enrichedBalances = visibleBalances.map((b) => ({
       ...b,
@@ -218,39 +213,52 @@ router.post("/types", requirePermission("leave", "create"), async (req: AuthRequ
     }
 
     const tid = req.auth!.tenantId;
-    const [created] = await db
-      .insert(leaveTypes)
-      .values({
-        tenantId: tid,
-        name: parsed.data.name,
-        code: parsed.data.code.toUpperCase(),
-        annualAllocation: parsed.data.annualAllocation.toFixed(1),
-        monthlyAccrual: parsed.data.monthlyAccrual.toFixed(2),
-        carryForwardLimit: parsed.data.carryForwardLimit.toFixed(1),
-        allowHalfDay: parsed.data.allowHalfDay,
-        isPaid: parsed.data.isPaid,
-        requiresDocument: parsed.data.requiresDocument,
-        description: parsed.data.description || "",
-      })
-      .returning();
-
-    // Seed balances for existing employees
-    const empList = await db.select().from(employees).where(eq(employees.tenantId, tid));
-    const year = new Date().getFullYear();
-    if (empList.length > 0) {
-      await db.insert(leaveBalances).values(
-        empList.map((e) => ({
+    const created = await db.transaction(async (tx) => {
+      const [lt] = await tx
+        .insert(leaveTypes)
+        .values({
           tenantId: tid,
-          employeeId: e.id,
-          leaveTypeId: created.id,
-          year,
-          allocated: created.annualAllocation,
-          used: "0.0",
-          pending: "0.0",
-          carriedForward: "0.0",
-        }))
-      );
-    }
+          name: parsed.data.name,
+          code: parsed.data.code.toUpperCase(),
+          annualAllocation: parsed.data.annualAllocation.toFixed(1),
+          monthlyAccrual: parsed.data.monthlyAccrual.toFixed(2),
+          carryForwardLimit: parsed.data.carryForwardLimit.toFixed(1),
+          allowHalfDay: parsed.data.allowHalfDay,
+          isPaid: parsed.data.isPaid,
+          requiresDocument: parsed.data.requiresDocument,
+          description: parsed.data.description || "",
+        })
+        .returning();
+
+      const empList = await tx.select().from(employees).where(eq(employees.tenantId, tid));
+      const year = new Date().getFullYear();
+      if (empList.length > 0) {
+        await tx.insert(leaveBalances).values(
+          empList.map((e) => ({
+            tenantId: tid,
+            employeeId: e.id,
+            leaveTypeId: lt.id,
+            year,
+            allocated: lt.annualAllocation,
+            used: "0.0",
+            pending: "0.0",
+            carriedForward: "0.0",
+          }))
+        );
+      }
+      return lt;
+    });
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "leave_type.created",
+      resourceType: "leave_type",
+      resourceId: created.id,
+      details: { code: created.code, annualAllocation: created.annualAllocation },
+      ipAddress: req.ip,
+    });
 
     res.status(201).json({ leaveType: created });
   } catch (err) {
@@ -260,7 +268,7 @@ router.post("/types", requirePermission("leave", "create"), async (req: AuthRequ
 });
 
 // Apply for leave (ESS or HR on behalf)
-router.post("/requests", async (req: AuthRequest, res) => {
+router.post("/requests", idempotencyGuard, async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       employeeId: z.number().int().positive().optional(),
@@ -270,7 +278,7 @@ router.post("/requests", async (req: AuthRequest, res) => {
       isHalfDay: z.boolean().default(false),
       halfDayPeriod: z.enum(["first_half", "second_half"]).nullable().optional(),
       reason: z.string().trim().min(2, "Please provide a brief reason (at least 2 characters)."),
-      documentName: z.string().optional(),
+      documentName: z.string().max(255).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -289,6 +297,15 @@ router.post("/requests", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: "Please select an employee to submit leave for." });
     }
 
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, targetEmployeeId), eq(employees.tenantId, tid)))
+      .limit(1);
+    if (!emp) {
+      return res.status(404).json({ error: "Employee not found in this workspace." });
+    }
+
     const [validLeaveType] = await db
       .select()
       .from(leaveTypes)
@@ -298,63 +315,107 @@ router.post("/requests", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: "Selected leave type is invalid for this workspace." });
     }
 
+    if (parsed.data.isHalfDay && !validLeaveType.allowHalfDay) {
+      return res.status(400).json({ error: "Half-day leave is not enabled for this leave policy." });
+    }
+    if (parsed.data.isHalfDay && parsed.data.startDate !== parsed.data.endDate) {
+      return res.status(400).json({ error: "Half-day leave must start and end on the same date." });
+    }
+
     const days = countLeaveDays(parsed.data.startDate, parsed.data.endDate, parsed.data.isHalfDay);
     if (days <= 0) {
       return res.status(400).json({ error: "End date must be on or after start date." });
     }
 
-    const year = new Date().getFullYear();
-    const [bal] = await db
-      .select()
-      .from(leaveBalances)
-      .where(
-        and(
-          eq(leaveBalances.tenantId, tid),
-          eq(leaveBalances.employeeId, targetEmployeeId),
-          eq(leaveBalances.leaveTypeId, parsed.data.leaveTypeId),
-          eq(leaveBalances.year, year)
-        )
-      )
-      .limit(1);
+    const year = new Date(`${parsed.data.startDate}T00:00:00Z`).getUTCFullYear();
 
-    if (bal) {
-      const available =
-        Number(bal.allocated) + Number(bal.carriedForward) - Number(bal.used) - Number(bal.pending);
-      if (days > available) {
-        return res.status(400).json({
-          error: `Insufficient leave balance (${available.toFixed(1)} days available, ${days} requested).`,
-        });
+    const txResult = await db.transaction(async (tx) => {
+      // Prevent overlapping pending/approved leave requests for the same employee
+      const existingRequests = await tx
+        .select({
+          startDate: leaveRequests.startDate,
+          endDate: leaveRequests.endDate,
+          status: leaveRequests.status,
+        })
+        .from(leaveRequests)
+        .where(
+          and(
+            eq(leaveRequests.tenantId, tid),
+            eq(leaveRequests.employeeId, targetEmployeeId)
+          )
+        );
+
+      if (
+        hasLeaveOverlap(
+          { startDate: parsed.data.startDate, endDate: parsed.data.endDate },
+          existingRequests
+        )
+      ) {
+        return {
+          ok: false as const,
+          status: 409,
+          error: "This leave request overlaps with an existing pending or approved leave.",
+        };
       }
-      await db
-        .update(leaveBalances)
-        .set({ pending: (Number(bal.pending) + days).toFixed(1) })
-        .where(eq(leaveBalances.id, bal.id));
+
+      const [bal] = await tx
+        .select()
+        .from(leaveBalances)
+        .where(
+          and(
+            eq(leaveBalances.tenantId, tid),
+            eq(leaveBalances.employeeId, targetEmployeeId),
+            eq(leaveBalances.leaveTypeId, parsed.data.leaveTypeId),
+            eq(leaveBalances.year, year)
+          )
+        )
+        .limit(1);
+
+      if (bal) {
+        const available = computeAvailableLeaveBalance(bal);
+        if (days > available) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `Insufficient leave balance (${available.toFixed(1)} days available, ${days} requested).`,
+          };
+        }
+        await tx
+          .update(leaveBalances)
+          .set({ pending: (Number(bal.pending) + days).toFixed(1) })
+          .where(and(eq(leaveBalances.id, bal.id), eq(leaveBalances.tenantId, tid)));
+      }
+
+      const [created] = await tx
+        .insert(leaveRequests)
+        .values({
+          tenantId: tid,
+          employeeId: targetEmployeeId,
+          leaveTypeId: parsed.data.leaveTypeId,
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          totalDays: days.toFixed(1),
+          isHalfDay: parsed.data.isHalfDay,
+          halfDayPeriod: parsed.data.isHalfDay ? parsed.data.halfDayPeriod || "first_half" : null,
+          reason: parsed.data.reason,
+          documentName: parsed.data.documentName || null,
+          status: "pending",
+        })
+        .returning();
+
+      return { ok: true as const, created };
+    });
+
+    if (!txResult.ok) {
+      return res.status(txResult.status).json({ error: txResult.error });
     }
 
-    const [created] = await db
-      .insert(leaveRequests)
-      .values({
-        tenantId: tid,
-        employeeId: targetEmployeeId,
-        leaveTypeId: parsed.data.leaveTypeId,
-        startDate: parsed.data.startDate,
-        endDate: parsed.data.endDate,
-        totalDays: days.toFixed(1),
-        isHalfDay: parsed.data.isHalfDay,
-        halfDayPeriod: parsed.data.isHalfDay ? parsed.data.halfDayPeriod || "first_half" : null,
-        reason: parsed.data.reason,
-        documentName: parsed.data.documentName || null,
-        status: "pending",
-      })
-      .returning();
-
     // Notify manager if present
-    const [emp] = await db.select().from(employees).where(eq(employees.id, targetEmployeeId)).limit(1);
-    if (emp?.reportingManagerId) {
+    if (emp.reportingManagerId) {
       const [mgr] = await db
         .select()
         .from(employees)
-        .where(eq(employees.id, emp.reportingManagerId))
+        .where(and(eq(employees.id, emp.reportingManagerId), eq(employees.tenantId, tid)))
         .limit(1);
       if (mgr?.userId) {
         await createAndEmitNotification({
@@ -368,7 +429,7 @@ router.post("/requests", async (req: AuthRequest, res) => {
       }
     }
 
-    res.status(201).json({ request: created });
+    res.status(201).json({ request: txResult.created });
   } catch (err) {
     console.error("Leave request failed:", err);
     res.status(500).json({ error: "Failed to submit leave request" });
@@ -378,11 +439,19 @@ router.post("/requests", async (req: AuthRequest, res) => {
 // Approve / Reject leave request
 router.post("/requests/:id/review", requirePermission("leave", "approve"), async (req: AuthRequest, res) => {
   try {
-    const reqId = Number(req.params.id);
-    const { decision, reviewNotes } = req.body as { decision: "approved" | "rejected"; reviewNotes?: string };
-    if (decision !== "approved" && decision !== "rejected") {
+    const reqId = parsePositiveInt(req.params.id);
+    if (!reqId) {
+      return res.status(400).json({ error: "Invalid leave request ID." });
+    }
+    const reviewSchema = z.object({
+      decision: z.enum(["approved", "rejected"]),
+      reviewNotes: z.string().max(1000).optional(),
+    });
+    const parsed = reviewSchema.safeParse(req.body);
+    if (!parsed.success) {
       return res.status(400).json({ error: "Decision must be approved or rejected" });
     }
+    const { decision, reviewNotes } = parsed.data;
     const trimmedNotes = (reviewNotes || "").trim();
     if (decision === "rejected" && trimmedNotes.length < 3) {
       return res.status(400).json({
@@ -420,49 +489,68 @@ router.post("/requests/:id/review", requirePermission("leave", "approve"), async
       }
     }
 
-    if (existing.status !== "pending") {
-      return res.status(400).json({ error: "Leave request has already been processed." });
-    }
-
-    const [updated] = await db
-      .update(leaveRequests)
-      .set({
-        status: decision,
-        reviewedBy: req.auth!.userId,
-        reviewedAt: new Date(),
-        reviewNotes: trimmedNotes || null,
-      })
-      .where(eq(leaveRequests.id, existing.id))
-      .returning();
-
     const days = Number(existing.totalDays);
-    const year = new Date().getFullYear();
-    const [bal] = await db
-      .select()
-      .from(leaveBalances)
-      .where(
-        and(
-          eq(leaveBalances.tenantId, tid),
-          eq(leaveBalances.employeeId, existing.employeeId),
-          eq(leaveBalances.leaveTypeId, existing.leaveTypeId),
-          eq(leaveBalances.year, year)
-        )
-      )
-      .limit(1);
+    const year = new Date(`${existing.startDate}T00:00:00Z`).getUTCFullYear();
 
-    if (bal) {
-      const nextPending = Math.max(0, Number(bal.pending) - days);
-      const nextUsed = decision === "approved" ? Number(bal.used) + days : Number(bal.used);
-      await db
-        .update(leaveBalances)
+    const updated = await db.transaction(async (tx) => {
+      const [nextRow] = await tx
+        .update(leaveRequests)
         .set({
-          pending: nextPending.toFixed(1),
-          used: nextUsed.toFixed(1),
+          status: decision,
+          reviewedBy: req.auth!.userId,
+          reviewedAt: new Date(),
+          reviewNotes: trimmedNotes || null,
         })
-        .where(eq(leaveBalances.id, bal.id));
+        .where(
+          and(
+            eq(leaveRequests.id, existing.id),
+            eq(leaveRequests.tenantId, tid),
+            eq(leaveRequests.status, "pending")
+          )
+        )
+        .returning();
+
+      if (!nextRow) {
+        return null;
+      }
+
+      const [bal] = await tx
+        .select()
+        .from(leaveBalances)
+        .where(
+          and(
+            eq(leaveBalances.tenantId, tid),
+            eq(leaveBalances.employeeId, existing.employeeId),
+            eq(leaveBalances.leaveTypeId, existing.leaveTypeId),
+            eq(leaveBalances.year, year)
+          )
+        )
+        .limit(1);
+
+      if (bal) {
+        const nextPending = Math.max(0, Number(bal.pending) - days);
+        const nextUsed = decision === "approved" ? Number(bal.used) + days : Number(bal.used);
+        await tx
+          .update(leaveBalances)
+          .set({
+            pending: nextPending.toFixed(1),
+            used: nextUsed.toFixed(1),
+          })
+          .where(and(eq(leaveBalances.id, bal.id), eq(leaveBalances.tenantId, tid)));
+      }
+
+      return nextRow;
+    });
+
+    if (!updated) {
+      return res.status(409).json({ error: "Leave request has already been processed." });
     }
 
-    const [emp] = await db.select().from(employees).where(eq(employees.id, existing.employeeId)).limit(1);
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(and(eq(employees.id, existing.employeeId), eq(employees.tenantId, tid)))
+      .limit(1);
     if (emp?.userId) {
       await createAndEmitNotification({
         tenantId: tid,
@@ -498,7 +586,10 @@ router.post("/requests/:id/review", requirePermission("leave", "approve"), async
 // Cancel own pending leave request
 router.post("/requests/:id/cancel", async (req: AuthRequest, res) => {
   try {
-    const reqId = Number(req.params.id);
+    const reqId = parsePositiveInt(req.params.id);
+    if (!reqId) {
+      return res.status(400).json({ error: "Invalid leave request ID." });
+    }
     const tid = req.auth!.tenantId;
     const [existing] = await db
       .select()
@@ -518,42 +609,171 @@ router.post("/requests/:id/cancel", async (req: AuthRequest, res) => {
     ) {
       return res.status(403).json({ error: "Forbidden" });
     }
-    if (existing.status !== "pending") {
-      return res.status(400).json({ error: "Only pending leave requests can be cancelled." });
-    }
-
-    const [updated] = await db
-      .update(leaveRequests)
-      .set({ status: "cancelled" })
-      .where(eq(leaveRequests.id, existing.id))
-      .returning();
 
     const days = Number(existing.totalDays);
-    const year = new Date().getFullYear();
-    const [bal] = await db
-      .select()
-      .from(leaveBalances)
-      .where(
-        and(
-          eq(leaveBalances.tenantId, tid),
-          eq(leaveBalances.employeeId, existing.employeeId),
-          eq(leaveBalances.leaveTypeId, existing.leaveTypeId),
-          eq(leaveBalances.year, year)
-        )
-      )
-      .limit(1);
+    const year = new Date(`${existing.startDate}T00:00:00Z`).getUTCFullYear();
 
-    if (bal) {
-      await db
-        .update(leaveBalances)
-        .set({ pending: Math.max(0, Number(bal.pending) - days).toFixed(1) })
-        .where(eq(leaveBalances.id, bal.id));
+    const updated = await db.transaction(async (tx) => {
+      const [cancelled] = await tx
+        .update(leaveRequests)
+        .set({ status: "cancelled" })
+        .where(
+          and(
+            eq(leaveRequests.id, existing.id),
+            eq(leaveRequests.tenantId, tid),
+            eq(leaveRequests.status, "pending")
+          )
+        )
+        .returning();
+
+      if (!cancelled) return null;
+
+      const [bal] = await tx
+        .select()
+        .from(leaveBalances)
+        .where(
+          and(
+            eq(leaveBalances.tenantId, tid),
+            eq(leaveBalances.employeeId, existing.employeeId),
+            eq(leaveBalances.leaveTypeId, existing.leaveTypeId),
+            eq(leaveBalances.year, year)
+          )
+        )
+        .limit(1);
+
+      if (bal) {
+        await tx
+          .update(leaveBalances)
+          .set({ pending: Math.max(0, Number(bal.pending) - days).toFixed(1) })
+          .where(and(eq(leaveBalances.id, bal.id), eq(leaveBalances.tenantId, tid)));
+      }
+      return cancelled;
+    });
+
+    if (!updated) {
+      return res.status(409).json({ error: "Only pending leave requests can be cancelled." });
     }
 
     res.json({ request: updated });
   } catch (err) {
     console.error("Leave cancel failed:", err);
     res.status(500).json({ error: "Failed to cancel leave request" });
+  }
+});
+
+// Audited HR balance adjustment
+router.post("/balances/adjust", requirePermission("leave", "update"), async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      employeeId: z.number().int().positive(),
+      leaveTypeId: z.number().int().positive(),
+      year: z.number().int().min(2020).max(2100).optional(),
+      allocated: z.number().min(0).max(365).optional(),
+      carriedForward: z.number().min(0).max(365).optional(),
+      used: z.number().min(0).max(365).optional(),
+      reason: z.string().trim().min(3, "Adjustment reason is required.").max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid balance adjustment" });
+    }
+    const tid = req.auth!.tenantId;
+    const year = parsed.data.year ?? new Date().getFullYear();
+
+    const [[emp], [lt]] = await Promise.all([
+      db
+        .select({ id: employees.id })
+        .from(employees)
+        .where(and(eq(employees.id, parsed.data.employeeId), eq(employees.tenantId, tid)))
+        .limit(1),
+      db
+        .select({ id: leaveTypes.id, annualAllocation: leaveTypes.annualAllocation })
+        .from(leaveTypes)
+        .where(and(eq(leaveTypes.id, parsed.data.leaveTypeId), eq(leaveTypes.tenantId, tid)))
+        .limit(1),
+    ]);
+    if (!emp || !lt) {
+      return res.status(404).json({ error: "Employee or leave policy not found in this workspace." });
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(leaveBalances)
+        .where(
+          and(
+            eq(leaveBalances.tenantId, tid),
+            eq(leaveBalances.employeeId, emp.id),
+            eq(leaveBalances.leaveTypeId, lt.id),
+            eq(leaveBalances.year, year)
+          )
+        )
+        .limit(1);
+
+      if (existing) {
+        const [row] = await tx
+          .update(leaveBalances)
+          .set({
+            allocated:
+              parsed.data.allocated !== undefined
+                ? parsed.data.allocated.toFixed(1)
+                : existing.allocated,
+            carriedForward:
+              parsed.data.carriedForward !== undefined
+                ? parsed.data.carriedForward.toFixed(1)
+                : existing.carriedForward,
+            used: parsed.data.used !== undefined ? parsed.data.used.toFixed(1) : existing.used,
+          })
+          .where(and(eq(leaveBalances.id, existing.id), eq(leaveBalances.tenantId, tid)))
+          .returning();
+        return row;
+      }
+
+      const [row] = await tx
+        .insert(leaveBalances)
+        .values({
+          tenantId: tid,
+          employeeId: emp.id,
+          leaveTypeId: lt.id,
+          year,
+          allocated:
+            parsed.data.allocated !== undefined
+              ? parsed.data.allocated.toFixed(1)
+              : lt.annualAllocation,
+          carriedForward:
+            parsed.data.carriedForward !== undefined
+              ? parsed.data.carriedForward.toFixed(1)
+              : "0.0",
+          used: parsed.data.used !== undefined ? parsed.data.used.toFixed(1) : "0.0",
+          pending: "0.0",
+        })
+        .returning();
+      return row;
+    });
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "leave.balance_adjusted",
+      resourceType: "leave_balance",
+      resourceId: updated.id,
+      details: {
+        employeeId: emp.id,
+        leaveTypeId: lt.id,
+        year,
+        reason: parsed.data.reason,
+        allocated: updated.allocated,
+        carriedForward: updated.carriedForward,
+        used: updated.used,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({ balance: updated });
+  } catch (err) {
+    console.error("Leave balance adjustment failed:", err);
+    res.status(500).json({ error: "Failed to adjust leave balance" });
   }
 });
 

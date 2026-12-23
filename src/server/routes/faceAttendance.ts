@@ -11,13 +11,22 @@ import {
   branches,
   employeeFaceProfiles,
   employees,
+  faceConsentRecords,
+  faceProfiles,
 } from "../../db/schema.ts";
 import {
   type AuthRequest,
+  isTenantWideScope,
   requireAuth,
   requirePermission,
+  resolveAccessScope,
 } from "../middleware/auth.ts";
 import { recordAuditLog } from "../services/realtime.ts";
+import {
+  computeWorkingHours,
+  parsePositiveInt,
+  validateSafeExternalUrl,
+} from "../services/domainLogic.ts";
 
 const router = Router();
 
@@ -142,19 +151,18 @@ function computeSimilarity(a: number[], b: number[]): {
   };
 }
 
-function computeWorkingHours(
-  firstIn?: string | null,
-  lastOut?: string | null,
-  breakMinutes = 60
-): string {
-  if (!firstIn || !lastOut) return "0.00";
-  const [inH, inM] = firstIn.split(":").map(Number);
-  const [outH, outM] = lastOut.split(":").map(Number);
-  if (Number.isNaN(inH) || Number.isNaN(outH)) return "0.00";
-  let diff = outH * 60 + outM - (inH * 60 + inM);
-  if (diff < 0) diff += 24 * 60;
-  const netMinutes = Math.max(0, diff - breakMinutes);
-  return (netMinutes / 60).toFixed(2);
+function validateCameraRtspUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    return { ok: false, error: "Invalid RTSP URL." };
+  }
+  const check = validateSafeExternalUrl(trimmed, ["rtsp:", "rtsps:"], {
+    allowPrivateNetwork: true,
+  });
+  if (!check.ok) {
+    return check;
+  }
+  return { ok: true, url: trimmed };
 }
 
 function buildEffectiveRtspUrl(camera: {
@@ -165,15 +173,21 @@ function buildEffectiveRtspUrl(camera: {
 }): string | null {
   let url = camera.rtspUrl?.trim() || "";
   if (!url && camera.onvifHost?.trim()) {
-    url = `rtsp://${camera.onvifHost.trim()}:554/Streaming/Channels/101`;
+    const host = camera.onvifHost.trim();
+    if (!/^[a-zA-Z0-9.:-]+$/.test(host) || host.startsWith("-")) return null;
+    url = `rtsp://${host}:554/Streaming/Channels/101`;
   }
   if (!url) return null;
+
+  const validated = validateCameraRtspUrl(url);
+  if (!validated.ok) return null;
+  url = validated.url;
 
   if (camera.username && !url.includes("@")) {
     const auth = camera.password
       ? `${encodeURIComponent(camera.username)}:${encodeURIComponent(camera.password)}`
       : encodeURIComponent(camera.username);
-    url = url.replace(/^rtsp:\/\//i, `rtsp://${auth}@`);
+    url = url.replace(/^(rtsps?):\/\//i, `$1://${auth}@`);
   }
   return url;
 }
@@ -184,49 +198,207 @@ const descriptorSchema = z
     message: "Face descriptor must be a 128-d or 512-d vector",
   });
 
-// Get face enrollment status for current user or specified employee (Admin/HR)
+// Get face enrollment & biometric consent status for current user or specified employee (HR/Admin/Manager)
 router.get("/status", async (req: AuthRequest, res) => {
   try {
     const tid = req.auth!.tenantId;
-    const requestedEmpId = req.query.employeeId ? Number(req.query.employeeId) : null;
-    const canManageOthers =
-      req.auth!.permissions?.attendance?.read ||
-      req.auth!.permissions?.employees?.read ||
-      req.auth!.isPlatformAdmin || req.auth!.roleSlug === "org_owner";
-
-    const targetEmpId =
-      requestedEmpId && canManageOthers ? requestedEmpId : req.auth!.employeeId;
-
-    if (!targetEmpId) {
-      return res.json({ enrolled: false, isActive: false, profile: null });
+    const requestedEmpId = req.query.employeeId ? parsePositiveInt(req.query.employeeId) : null;
+    if (req.query.employeeId && !requestedEmpId) {
+      return res.status(400).json({ error: "Invalid employeeId query parameter." });
     }
 
-    const [profile] = await db
-      .select({
-        id: employeeFaceProfiles.id,
-        employeeId: employeeFaceProfiles.employeeId,
-        referenceImageUrl: employeeFaceProfiles.referenceImageUrl,
-        enrolledAt: employeeFaceProfiles.enrolledAt,
-        updatedAt: employeeFaceProfiles.updatedAt,
-        isActive: employeeFaceProfiles.isActive,
-      })
-      .from(employeeFaceProfiles)
-      .where(
-        and(
-          eq(employeeFaceProfiles.tenantId, tid),
-          eq(employeeFaceProfiles.employeeId, targetEmpId)
+    const scope = resolveAccessScope(req.auth!);
+    const tenantWide = isTenantWideScope(req.auth!);
+    let targetEmpId = req.auth!.employeeId;
+
+    if (requestedEmpId && requestedEmpId !== req.auth!.employeeId) {
+      if (!tenantWide && scope !== "manager_mss") {
+        return res.status(403).json({ error: "Forbidden: Cannot inspect another employee's biometric status." });
+      }
+      const [emp] = await db
+        .select({ id: employees.id, reportingManagerId: employees.reportingManagerId })
+        .from(employees)
+        .where(and(eq(employees.id, requestedEmpId), eq(employees.tenantId, tid)))
+        .limit(1);
+      if (!emp) {
+        return res.status(404).json({ error: "Employee not found in this workspace." });
+      }
+      if (!tenantWide && emp.reportingManagerId !== req.auth!.employeeId) {
+        return res.status(403).json({ error: "Forbidden: You can only view status for your direct reports." });
+      }
+      targetEmpId = emp.id;
+    }
+
+    if (!targetEmpId) {
+      return res.json({ enrolled: false, isActive: false, profile: null, consent: null });
+    }
+
+    const [[profile], [consent]] = await Promise.all([
+      db
+        .select({
+          id: employeeFaceProfiles.id,
+          employeeId: employeeFaceProfiles.employeeId,
+          referenceImageUrl: employeeFaceProfiles.referenceImageUrl,
+          enrolledAt: employeeFaceProfiles.enrolledAt,
+          updatedAt: employeeFaceProfiles.updatedAt,
+          isActive: employeeFaceProfiles.isActive,
+        })
+        .from(employeeFaceProfiles)
+        .where(
+          and(
+            eq(employeeFaceProfiles.tenantId, tid),
+            eq(employeeFaceProfiles.employeeId, targetEmpId)
+          )
         )
-      )
-      .limit(1);
+        .limit(1),
+      db
+        .select()
+        .from(faceConsentRecords)
+        .where(
+          and(
+            eq(faceConsentRecords.tenantId, tid),
+            eq(faceConsentRecords.employeeId, targetEmpId)
+          )
+        )
+        .orderBy(desc(faceConsentRecords.createdAt))
+        .limit(1),
+    ]);
 
     res.json({
       enrolled: Boolean(profile && profile.isActive),
       isActive: Boolean(profile?.isActive),
       profile: profile || null,
+      consent: consent
+        ? {
+            id: consent.id,
+            consentGiven: Boolean(consent.consentGiven && !consent.withdrawnAt),
+            policyVersion: consent.policyVersion,
+            consentedAt: consent.consentedAt,
+            withdrawnAt: consent.withdrawnAt,
+          }
+        : null,
     });
   } catch (err) {
     console.error("Failed to fetch face status:", err);
     res.status(500).json({ error: "Failed to check face enrollment status" });
+  }
+});
+
+// Biometric Privacy Controls: Consent Tracking, Withdrawal & Permanent Purge
+router.get("/consent", async (req: AuthRequest, res) => {
+  try {
+    const tid = req.auth!.tenantId;
+    const empId = req.auth!.employeeId;
+    if (!empId) {
+      return res.json({ consent: null, retentionPolicyDays: 365 });
+    }
+    const [latest] = await db
+      .select()
+      .from(faceConsentRecords)
+      .where(and(eq(faceConsentRecords.tenantId, tid), eq(faceConsentRecords.employeeId, empId)))
+      .orderBy(desc(faceConsentRecords.createdAt))
+      .limit(1);
+
+    res.json({
+      consent: latest || null,
+      retentionPolicyDays: 365,
+    });
+  } catch (err) {
+    console.error("Failed to fetch biometric consent:", err);
+    res.status(500).json({ error: "Failed to load biometric consent status" });
+  }
+});
+
+router.post("/consent", async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      policyVersion: z.string().trim().min(1).max(32).default("v1.0"),
+      accepted: z.literal(true),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Explicit biometric consent acceptance is required." });
+    }
+    const empId = req.auth!.employeeId;
+    if (!empId) {
+      return res.status(400).json({ error: "No employee profile linked to your account." });
+    }
+    const tid = req.auth!.tenantId;
+
+    const [created] = await db
+      .insert(faceConsentRecords)
+      .values({
+        tenantId: tid,
+        employeeId: empId,
+        consentGiven: true,
+        policyVersion: parsed.data.policyVersion,
+        consentedAt: new Date(),
+        withdrawnAt: null,
+      })
+      .returning();
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "biometric.consent_granted",
+      resourceType: "face_consent",
+      resourceId: created.id,
+      details: { employeeId: empId, policyVersion: created.policyVersion },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ consent: created });
+  } catch (err) {
+    console.error("Failed to record biometric consent:", err);
+    res.status(500).json({ error: "Failed to record biometric consent" });
+  }
+});
+
+router.post("/consent/withdraw", async (req: AuthRequest, res) => {
+  try {
+    const empId = req.auth!.employeeId;
+    if (!empId) {
+      return res.status(400).json({ error: "No employee profile linked to your account." });
+    }
+    const tid = req.auth!.tenantId;
+    const now = new Date();
+
+    const result = await db.transaction(async (tx) => {
+      await tx
+        .update(faceConsentRecords)
+        .set({ consentGiven: false, withdrawnAt: now })
+        .where(and(eq(faceConsentRecords.tenantId, tid), eq(faceConsentRecords.employeeId, empId)));
+
+      const [revokedLegacy] = await tx
+        .update(employeeFaceProfiles)
+        .set({ isActive: false, updatedAt: now })
+        .where(and(eq(employeeFaceProfiles.tenantId, tid), eq(employeeFaceProfiles.employeeId, empId)))
+        .returning({ id: employeeFaceProfiles.id });
+
+      await tx
+        .update(faceProfiles)
+        .set({ status: "revoked", revokedAt: now, revokedBy: req.auth!.userId, revokeReason: "consent_withdrawn" })
+        .where(and(eq(faceProfiles.tenantId, tid), eq(faceProfiles.employeeId, empId)));
+
+      return { revokedProfile: Boolean(revokedLegacy) };
+    });
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "biometric.consent_withdrawn",
+      resourceType: "face_consent",
+      resourceId: empId,
+      details: { employeeId: empId, revokedProfile: result.revokedProfile },
+      ipAddress: req.ip,
+    });
+
+    res.json({ withdrawn: true, revokedProfile: result.revokedProfile });
+  } catch (err) {
+    console.error("Failed to withdraw biometric consent:", err);
+    res.status(500).json({ error: "Failed to withdraw biometric consent" });
   }
 });
 
@@ -622,75 +794,111 @@ router.post("/verify-punch", async (req: AuthRequest, res) => {
       return res.status(404).json({ error: "Matched employee record not found in this tenant." });
     }
 
-    // Verified! Execute standard check-in / check-out logic on attendance_records
+    // Verified! Persist attendance punch and face verification log atomically
     const now = new Date();
     const today = now.toISOString().slice(0, 10);
     const timeStr = now.toTimeString().slice(0, 5);
 
-    const [existing] = await db
-      .select()
-      .from(attendanceRecords)
-      .where(
-        and(
-          eq(attendanceRecords.tenantId, tid),
-          eq(attendanceRecords.employeeId, targetEmpId!),
-          eq(attendanceRecords.attendanceDate, today)
-        )
-      )
-      .limit(1);
+    let txOutcome:
+      | { ok: false; status: number; error: string }
+      | { ok: true; savedRecord: typeof attendanceRecords.$inferSelect; faceLog: typeof attendanceFaceLogs.$inferSelect };
 
-    let savedRecord;
     try {
-      if (parsed.data.actionType === "CHECK_IN") {
-        if (existing?.firstIn) {
-          return res.status(400).json({
-            error: `${empRow.fullName} already checked in today at ${existing.firstIn}.`,
-          });
-        }
-        const isLate = timeStr > "09:15";
-        if (existing) {
-          [savedRecord] = await db
+      txOutcome = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(attendanceRecords)
+          .where(
+            and(
+              eq(attendanceRecords.tenantId, tid),
+              eq(attendanceRecords.employeeId, targetEmpId!),
+              eq(attendanceRecords.attendanceDate, today)
+            )
+          )
+          .limit(1);
+
+        let record: typeof attendanceRecords.$inferSelect;
+        if (parsed.data.actionType === "CHECK_IN") {
+          if (existing?.firstIn) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: `${empRow.fullName} already checked in today at ${existing.firstIn}.`,
+            };
+          }
+          const isLate = timeStr > "09:15";
+          if (existing) {
+            [record] = await tx
+              .update(attendanceRecords)
+              .set({
+                firstIn: timeStr,
+                status: isLate ? "late" : "present",
+                isMissingPunch: true,
+                source: kioskMode ? "face_kiosk" : "face_web",
+              })
+              .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)))
+              .returning();
+          } else {
+            [record] = await tx
+              .insert(attendanceRecords)
+              .values({
+                tenantId: tid,
+                employeeId: targetEmpId!,
+                attendanceDate: today,
+                status: isLate ? "late" : "present",
+                firstIn: timeStr,
+                isMissingPunch: true,
+                source: kioskMode ? "face_kiosk" : "face_web",
+              })
+              .returning();
+          }
+        } else {
+          if (!existing || !existing.firstIn) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: `Cannot check out ${empRow.fullName} before checking in today.`,
+            };
+          }
+          if (existing.lastOut) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: `${empRow.fullName} already checked out today at ${existing.lastOut}.`,
+            };
+          }
+          const hours = computeWorkingHours(existing.firstIn, timeStr, existing.breakMinutes);
+          const isEarly = timeStr < "17:45";
+          [record] = await tx
             .update(attendanceRecords)
             .set({
-              firstIn: timeStr,
-              status: isLate ? "late" : "present",
+              lastOut: timeStr,
+              workingHours: hours,
+              isEarlyDeparture: isEarly,
               isMissingPunch: false,
-              source: kioskMode ? "face_kiosk" : "face_web",
             })
-            .where(eq(attendanceRecords.id, existing.id))
-            .returning();
-        } else {
-          [savedRecord] = await db
-            .insert(attendanceRecords)
-            .values({
-              tenantId: tid,
-              employeeId: targetEmpId!,
-              attendanceDate: today,
-              status: isLate ? "late" : "present",
-              firstIn: timeStr,
-              source: kioskMode ? "face_kiosk" : "face_web",
-            })
+            .where(and(eq(attendanceRecords.id, existing.id), eq(attendanceRecords.tenantId, tid)))
             .returning();
         }
-      } else {
-        if (!existing || !existing.firstIn) {
-          return res.status(400).json({
-            error: `Cannot check out ${empRow.fullName} before checking in today.`,
-          });
-        }
-        const hours = computeWorkingHours(existing.firstIn, timeStr, existing.breakMinutes);
-        const isEarly = timeStr < "17:45";
-        [savedRecord] = await db
-          .update(attendanceRecords)
-          .set({
-            lastOut: timeStr,
-            workingHours: hours,
-            isEarlyDeparture: isEarly,
-            isMissingPunch: false,
+
+        const [log] = await tx
+          .insert(attendanceFaceLogs)
+          .values({
+            tenantId: tid,
+            employeeId: targetEmpId!,
+            attendanceId: record.id,
+            actionType: parsed.data.actionType,
+            matchScore: Number(matchedSimilarity.toFixed(4)),
+            livenessPassed: true,
+            livenessChallenges: parsed.data.livenessChallenges,
+            deviceInfo,
+            ipAddress,
+            status: "VERIFIED",
           })
-          .where(eq(attendanceRecords.id, existing.id))
           .returning();
-      }
+
+        return { ok: true as const, savedRecord: record, faceLog: log };
+      });
     } catch (dbErr: any) {
       console.error("Failed to save attendance record after face verification:", dbErr);
       return res.status(500).json({
@@ -698,23 +906,12 @@ router.post("/verify-punch", async (req: AuthRequest, res) => {
       });
     }
 
-    clearFailedAttempts(tid, req.auth!.userId);
+    if (!txOutcome.ok) {
+      return res.status(txOutcome.status).json({ error: txOutcome.error });
+    }
 
-    const [faceLog] = await db
-      .insert(attendanceFaceLogs)
-      .values({
-        tenantId: tid,
-        employeeId: targetEmpId!,
-        attendanceId: savedRecord.id,
-        actionType: parsed.data.actionType,
-        matchScore: Number(matchedSimilarity.toFixed(4)),
-        livenessPassed: true,
-        livenessChallenges: parsed.data.livenessChallenges,
-        deviceInfo,
-        ipAddress,
-        status: "VERIFIED",
-      })
-      .returning();
+    const { savedRecord, faceLog } = txOutcome;
+    clearFailedAttempts(tid, req.auth!.userId);
 
     await recordAuditLog({
       tenantId: tid,
@@ -793,7 +990,10 @@ router.delete(
   async (req: AuthRequest, res) => {
     try {
       const tid = req.auth!.tenantId;
-      const empId = Number(req.params.employeeId);
+      const empId = parsePositiveInt(req.params.employeeId);
+      if (!empId) {
+        return res.status(400).json({ error: "Invalid employee ID." });
+      }
       const [updated] = await db
         .update(employeeFaceProfiles)
         .set({ isActive: false, updatedAt: new Date() })
@@ -827,6 +1027,61 @@ router.delete(
     }
   }
 );
+
+// Biometric right-to-erasure: permanently purge biometric templates & mark consent withdrawn
+router.delete("/profile/:employeeId/purge", async (req: AuthRequest, res) => {
+  try {
+    const tid = req.auth!.tenantId;
+    const empId = parsePositiveInt(req.params.employeeId);
+    if (!empId) {
+      return res.status(400).json({ error: "Invalid employee ID." });
+    }
+    const isSelf = req.auth!.employeeId === empId;
+    const isPrivileged =
+      isTenantWideScope(req.auth!) || Boolean(req.auth!.permissions?.attendance?.delete);
+    if (!isSelf && !isPrivileged) {
+      return res.status(403).json({ error: "Forbidden: Cannot purge another employee's biometric data." });
+    }
+
+    const [emp] = await db
+      .select({ id: employees.id })
+      .from(employees)
+      .where(and(eq(employees.id, empId), eq(employees.tenantId, tid)))
+      .limit(1);
+    if (!emp) {
+      return res.status(404).json({ error: "Employee not found in this workspace." });
+    }
+
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(employeeFaceProfiles)
+        .where(and(eq(employeeFaceProfiles.tenantId, tid), eq(employeeFaceProfiles.employeeId, empId)));
+      await tx
+        .delete(faceProfiles)
+        .where(and(eq(faceProfiles.tenantId, tid), eq(faceProfiles.employeeId, empId)));
+      await tx
+        .update(faceConsentRecords)
+        .set({ consentGiven: false, withdrawnAt: new Date() })
+        .where(and(eq(faceConsentRecords.tenantId, tid), eq(faceConsentRecords.employeeId, empId)));
+    });
+
+    await recordAuditLog({
+      tenantId: tid,
+      actorUserId: req.auth!.userId,
+      actorName: req.auth!.fullName,
+      action: "biometric.data_purged",
+      resourceType: "employee_face_profile",
+      resourceId: empId,
+      details: { employeeId: empId, selfRequested: isSelf },
+      ipAddress: req.ip,
+    });
+
+    res.json({ purged: true });
+  } catch (err) {
+    console.error("Failed to purge biometric data:", err);
+    res.status(500).json({ error: "Failed to purge biometric data" });
+  }
+});
 
 // ============================================================================
 // External ONVIF / RTSP IP Camera Management & Stream Proxy
@@ -901,6 +1156,31 @@ router.post(
         });
       }
 
+      if (parsed.data.branchId) {
+        const [br] = await db
+          .select({ id: branches.id })
+          .from(branches)
+          .where(and(eq(branches.id, parsed.data.branchId), eq(branches.tenantId, req.auth!.tenantId)))
+          .limit(1);
+        if (!br) {
+          return res.status(400).json({ error: "Selected branch does not belong to this organization." });
+        }
+      }
+
+      if (parsed.data.rtspUrl?.trim()) {
+        const rtspCheck = validateCameraRtspUrl(parsed.data.rtspUrl);
+        if (!rtspCheck.ok) {
+          return res.status(400).json({ error: rtspCheck.error });
+        }
+      }
+
+      if (parsed.data.onvifHost?.trim()) {
+        const host = parsed.data.onvifHost.trim();
+        if (!/^[a-zA-Z0-9.:-]+$/.test(host) || host.startsWith("-") || host === "169.254.169.254") {
+          return res.status(400).json({ error: "Invalid ONVIF host address." });
+        }
+      }
+
       const [created] = await db
         .insert(attendanceCameras)
         .values({
@@ -952,7 +1232,10 @@ router.delete(
   requirePermission("attendance", "delete"),
   async (req: AuthRequest, res) => {
     try {
-      const camId = Number(req.params.id);
+      const camId = parsePositiveInt(req.params.id);
+      if (!camId) {
+        return res.status(400).json({ error: "Invalid camera ID." });
+      }
       const [updated] = await db
         .update(attendanceCameras)
         .set({ isActive: false })
@@ -976,8 +1259,11 @@ router.delete(
 );
 
 // Live MJPEG stream proxy (RTSP -> multipart/x-mixed-replace via ffmpeg)
-router.get("/stream/:cameraId", async (req: AuthRequest, res) => {
-  const camId = Number(req.params.cameraId);
+router.get("/stream/:cameraId", requirePermission("attendance", "read"), async (req: AuthRequest, res) => {
+  const camId = parsePositiveInt(req.params.cameraId);
+  if (!camId) {
+    return res.status(400).json({ error: "Invalid camera ID." });
+  }
   const [camera] = await db
     .select()
     .from(attendanceCameras)
@@ -996,7 +1282,7 @@ router.get("/stream/:cameraId", async (req: AuthRequest, res) => {
 
   const rtspUrl = buildEffectiveRtspUrl(camera);
   if (!rtspUrl) {
-    return res.status(400).json({ error: "Camera RTSP URL is not configured" });
+    return res.status(400).json({ error: "Camera RTSP URL is invalid or not configured" });
   }
 
   const boundary = "ffmpeg";
@@ -1034,7 +1320,6 @@ router.get("/stream/:cameraId", async (req: AuthRequest, res) => {
         "Cache-Control": "no-cache, no-store, must-revalidate",
         Pragma: "no-cache",
         Connection: "keep-alive",
-        "Access-Control-Allow-Origin": "*",
       });
     }
     res.write(chunk);
@@ -1056,8 +1341,11 @@ router.get("/stream/:cameraId", async (req: AuthRequest, res) => {
 });
 
 // Single JPEG snapshot fallback from RTSP stream
-router.post("/capture-frame/:cameraId", async (req: AuthRequest, res) => {
-  const camId = Number(req.params.cameraId);
+router.post("/capture-frame/:cameraId", requirePermission("attendance", "read"), async (req: AuthRequest, res) => {
+  const camId = parsePositiveInt(req.params.cameraId);
+  if (!camId) {
+    return res.status(400).json({ error: "Invalid camera ID." });
+  }
   const [camera] = await db
     .select()
     .from(attendanceCameras)

@@ -43,7 +43,17 @@ export async function createAndEmitNotification(params: {
   userId: number;
   title: string;
   message: string;
-  category: "leave" | "attendance" | "shift" | "approval" | "announcement" | "system";
+  category:
+    | "leave"
+    | "attendance"
+    | "shift"
+    | "approval"
+    | "announcement"
+    | "project"
+    | "ess"
+    | "helpdesk"
+    | "exit"
+    | "system";
   linkPath?: string;
 }) {
   try {

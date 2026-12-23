@@ -1,9 +1,37 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CalendarDays, Check, Clock, Download, Layers, Plus, Users, X } from "lucide-react";
+import {
+  Bell,
+  CalendarDays,
+  Check,
+  Clock,
+  Download,
+  FileText,
+  FolderKanban,
+  GitPullRequest,
+  Layers,
+  LifeBuoy,
+  Megaphone,
+  Plus,
+  UserCog,
+  Users,
+  X,
+} from "lucide-react";
 import { useAuth } from "../context/AuthContext.tsx";
-import { getLocalDateString, getLocalTimeString } from "../lib/localTime.ts";
 import { ApplyLeaveDrawer } from "../components/leave/ApplyLeaveDrawer.tsx";
 import { RejectLeaveDrawer } from "../components/leave/RejectLeaveDrawer.tsx";
+import {
+  EmployeeHierarchyCard,
+  HierarchyExplorer,
+  type HierarchyPayload,
+} from "../components/organization/HierarchyExplorer.tsx";
+import { EssProjectsView } from "../components/ess/EssProjectsView.tsx";
+import { EssOnboardingView, EssProfileView } from "../components/ess/EssLifecycleView.tsx";
+import { EssDocumentsView } from "../components/ess/EssDocumentsView.tsx";
+import { EssAssetsExpensesView } from "../components/ess/EssAssetsExpensesView.tsx";
+import { EssGrowthView } from "../components/ess/EssGrowthView.tsx";
+import { EssHelpdeskView } from "../components/ess/EssHelpdeskView.tsx";
+import { EssExitView } from "../components/ess/EssExitView.tsx";
+import { EssAttendanceExtras } from "../components/ess/EssAttendanceExtras.tsx";
 import {
   Avatar,
   Drawer,
@@ -38,10 +66,26 @@ export const WorkspacePage: React.FC<{
 }> = ({ onNotify, initialIntent, onConsumeIntent }) => {
   const { apiFetch, user } = useAuth();
   const [data, setData] = useState<any>(null);
+  const [essSummary, setEssSummary] = useState<any>(null);
+  const [hierarchyData, setHierarchyData] = useState<HierarchyPayload | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<"personal" | "attendance" | "leave" | "shifts" | "team">(
-    "personal"
-  );
+  const [essIntent, setEssIntent] = useState<string | null>(null);
+  const [tab, setTab] = useState<
+    | "personal"
+    | "profile"
+    | "onboarding"
+    | "projects"
+    | "attendance"
+    | "leave"
+    | "shifts"
+    | "documents"
+    | "assets"
+    | "growth"
+    | "helpdesk"
+    | "exit"
+    | "hierarchy"
+    | "team"
+  >("personal");
 
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [leaveError, setLeaveError] = useState<string | null>(null);
@@ -76,8 +120,14 @@ export const WorkspacePage: React.FC<{
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<any>(`/api/dashboard/workspace?localDate=${getLocalDateString()}`);
+      const [res, hierRes, sumRes] = await Promise.all([
+        apiFetch<any>("/api/dashboard/workspace"),
+        apiFetch<HierarchyPayload>("/api/organization/hierarchy").catch(() => null),
+        apiFetch<any>("/api/ess/summary").catch(() => null),
+      ]);
       setData(res);
+      setHierarchyData(hierRes);
+      setEssSummary(sumRes);
       setLeaveForm((f) => {
         const types: any[] = res.leaveTypes || [];
         const emps: any[] = res.employees || [];
@@ -130,11 +180,7 @@ export const WorkspacePage: React.FC<{
     try {
       await apiFetch("/api/attendance/clock", {
         method: "POST",
-        body: JSON.stringify({
-          action,
-          clientDate: getLocalDateString(),
-          clientTime: getLocalTimeString(),
-        }),
+        body: JSON.stringify({ action }),
       });
       onNotify(action === "in" ? "Checked in" : "Checked out");
       load();
@@ -284,112 +330,261 @@ export const WorkspacePage: React.FC<{
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
 
+  const workspaceGroupMap: Record<string, "home" | "time" | "profile" | "requests" | "growth"> = {
+    personal: "home",
+    attendance: "time",
+    leave: "time",
+    shifts: "time",
+    profile: "profile",
+    documents: "profile",
+    onboarding: "profile",
+    exit: "profile",
+    assets: "requests",
+    helpdesk: "requests",
+    projects: "growth",
+    growth: "growth",
+    hierarchy: "growth",
+    team: "growth",
+  };
+
+  const activeGroup = workspaceGroupMap[tab] || "home";
+
+  const groupDefaults: Record<string, typeof tab> = {
+    home: "personal",
+    time: "attendance",
+    profile: "profile",
+    requests: "assets",
+    growth: "projects",
+  };
+
+  const subTabs: Array<{ key: typeof tab; label: string; count?: number }> =
+    activeGroup === "time"
+      ? [
+          { key: "attendance", label: "Attendance", count: data.attendance.length || undefined },
+          { key: "leave", label: "Leave Requests", count: data.leaveRequests.length || undefined },
+          { key: "shifts", label: "My Shifts", count: data.roster.length || undefined },
+        ]
+      : activeGroup === "profile"
+      ? [
+          { key: "profile", label: "My Profile" },
+          { key: "documents", label: "Documents" },
+          { key: "onboarding", label: "Getting Started" },
+          { key: "exit", label: "Resignation & Exit" },
+        ]
+      : activeGroup === "requests"
+      ? [
+          { key: "assets", label: "Expenses & Assets" },
+          { key: "helpdesk", label: "HR Requests", count: essSummary?.openTicketsCount || undefined },
+        ]
+      : activeGroup === "growth"
+      ? [
+          { key: "projects", label: "My Projects", count: essSummary?.activeProjects?.length || undefined },
+          { key: "growth", label: "Growth & Learning" },
+          { key: "hierarchy", label: "Reporting Structure" },
+          ...(data.team?.isManager
+            ? [{ key: "team" as const, label: "My Direct Team", count: data.team.members.length }]
+            : []),
+        ]
+      : [];
+
   return (
     <div className="space-y-5">
-      {/* Personal Sunrise Studio Header */}
-      <div className="relative overflow-hidden bg-gradient-to-br from-stone-900 via-[#292018] to-[#451A03] text-white border border-amber-500/30 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4 shadow-[0_14px_34px_-12px_rgba(180,83,9,0.45)]">
-        <div className="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-amber-500/15 blur-3xl" />
-        <div className="relative flex items-center gap-4">
-          <div className="p-1 rounded-2xl ring-2 ring-amber-400/50 bg-amber-500/10">
-            <Avatar src={profile?.avatarUrl} name={profile?.fullName || "Workspace"} size="lg" />
-          </div>
-          <div>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-400/15 border border-amber-300/25 text-[10px] font-semibold uppercase tracking-wider text-amber-200">
-              {greeting} · Personal Studio
-            </span>
-            <h1 className="text-2xl font-bold text-white tracking-tight mt-1.5">
-              {profile ? profile.fullName : "My Workspace"}
+      {/* Clean Personal Header */}
+      <div className="bg-surface border border-border-subtle rounded-xl px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <Avatar src={profile?.avatarUrl} name={profile?.fullName || "My HR"} size="lg" />
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-ink-muted">{greeting}</p>
+            <h1 className="text-2xl font-bold text-ink tracking-tight truncate">
+              {profile ? profile.fullName : "My HR"}
             </h1>
-            <p className="text-xs text-amber-100/75 mt-0.5">
+            <p className="text-sm text-ink-muted mt-0.5 truncate">
               {profile
-                ? `${profile.employeeCode} · ${profile.designationTitle || "Member"} · ${profile.departmentName || "Org"
-                }`
-                : "Employee & Manager Self-Service"}
+                ? `${profile.designationTitle || "Team Member"} · ${profile.departmentName || "Company"}`
+                : "Everything about your work, leave, and requests in one place."}
             </p>
           </div>
         </div>
 
         {profile && (
-          <div className="relative flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
             {!checkedIn ? (
               <button
                 type="button"
                 onClick={() => handleClock("in")}
-                className="btn-shine px-4 py-2 text-xs font-semibold text-stone-950 bg-gradient-to-r from-amber-400 to-yellow-300 hover:brightness-105 rounded-xl shadow-[0_6px_18px_-4px_rgba(251,191,36,0.5),inset_0_1px_0_rgba(255,255,255,0.6)] hover:-translate-y-0.5 transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className={`${primaryBtnClass} flex-1 sm:flex-initial`}
               >
-                <Clock className="w-3.5 h-3.5" /> Check In
+                <Clock className="w-4 h-4" aria-hidden="true" /> Check In
               </button>
             ) : !checkedOut ? (
               <button
                 type="button"
                 onClick={() => handleClock("out")}
-                className="px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                className={`${primaryBtnClass} flex-1 sm:flex-initial`}
               >
-                <Clock className="w-3.5 h-3.5" /> Check Out
+                <Clock className="w-4 h-4" aria-hidden="true" /> Check Out
               </button>
             ) : (
               <StatusText
                 status="completed"
-                label={`Completed (${data.todayRecord?.workingHours || 0}h)`}
+                label={`Shift done (${data.todayRecord?.workingHours || 0}h)`}
               />
             )}
             <button
               type="button"
               onClick={() => setLeaveOpen(true)}
-              className="px-4 py-2 text-xs font-medium text-amber-100 bg-white/10 border border-amber-300/25 hover:bg-white/15 rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className={`${secondaryBtnClass} flex-1 sm:flex-initial`}
             >
-              <Plus className="w-3.5 h-3.5 text-amber-300" /> Apply Leave
+              <Plus className="w-4 h-4" aria-hidden="true" /> Apply Leave
             </button>
           </div>
         )}
       </div>
 
-      {/* Summary KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {/* Simple Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
-          label="Today's Punch"
+          label="Today's Attendance"
           value={
             data.todayRecord?.firstIn
-              ? `${data.todayRecord.firstIn} → ${data.todayRecord.lastOut || "Active"}`
-              : "Not Punched"
+              ? `${data.todayRecord.firstIn} → ${data.todayRecord.lastOut || "Working"}`
+              : "Not checked in"
           }
-          subtitle={profile?.branchName || "Workspace attendance"}
+          subtitle={`${data.todayRecord?.workingHours || 0}h worked today`}
           icon={Clock}
-          tone="teal"
+          tone="emerald"
         />
         <KpiCard
-          label="Available Leave Balance"
-          value={`${totalAvailableDays.toFixed(1)}d`}
-          subtitle={`Across ${(data.leaveBalances || []).length} leave policies`}
+          label="Leave Balance"
+          value={`${totalAvailableDays.toFixed(1)} days`}
+          subtitle="Available to use"
           icon={CalendarDays}
-          tone="indigo"
+          tone="orange"
+          onClick={() => setTab("leave")}
         />
         <KpiCard
-          label={data.team?.isManager ? "Pending Team Approvals" : "Upcoming Rostered Shifts"}
-          value={data.team?.isManager ? teamPendingCount : (data.roster || []).length}
+          label="My Projects"
+          value={essSummary?.activeProjects?.length ?? 0}
+          subtitle={`${essSummary?.totalActiveAllocation ?? 0}% of your time`}
+          icon={FolderKanban}
+          tone="blue"
+          onClick={() => setTab("projects")}
+        />
+        <KpiCard
+          label={data.team?.isManager ? "Team Approvals" : "Open Requests"}
+          value={
+            data.team?.isManager
+              ? teamPendingCount
+              : (essSummary?.pendingTasksCount ?? 0) + (essSummary?.pendingRequestsCount ?? 0)
+          }
           subtitle={
             data.team?.isManager
-              ? `${data.team.members.length} direct reports`
-              : "Scheduled shifts"
+              ? `${data.team.members.length} team members`
+              : `${essSummary?.openTicketsCount ?? 0} open HR request(s)`
           }
           icon={data.team?.isManager ? Users : Layers}
-          tone={data.team?.isManager ? "amber" : "blue"}
+          tone="amber"
         />
       </div>
 
+      {/* Friendly Quick Actions */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { label: "Apply Leave", icon: CalendarDays, onClick: () => setLeaveOpen(true) },
+          {
+            label: "Correct Attendance",
+            icon: Clock,
+            onClick: () => {
+              setTab("attendance");
+              setRegOpen(true);
+            },
+          },
+          {
+            label: "Request a Document",
+            icon: FileText,
+            onClick: () => {
+              setEssIntent("request-doc");
+              setTab("documents");
+            },
+          },
+          {
+            label: "Ask HR for Help",
+            icon: LifeBuoy,
+            onClick: () => {
+              setEssIntent("raise-ticket");
+              setTab("helpdesk");
+            },
+          },
+          {
+            label: "Expense Claims",
+            icon: GitPullRequest,
+            onClick: () => setTab("assets"),
+          },
+          { label: "Update Profile", icon: UserCog, onClick: () => setTab("profile") },
+        ].map((qa) => {
+          const Icon = qa.icon;
+          return (
+            <button
+              key={qa.label}
+              type="button"
+              onClick={qa.onClick}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium bg-surface border border-border-subtle text-ink hover:bg-surface-subtle hover:border-gray-300 transition-colors whitespace-nowrap min-h-[38px]"
+            >
+              <Icon className="w-4 h-4 text-ink-muted" aria-hidden="true" />
+              {qa.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 5 Clear Primary Sections (replacing 14 cramped tabs) */}
       <SectionTabs
         tabs={[
-          { key: "personal", label: "My Overview" },
-          { key: "attendance", label: "My Attendance & Corrections", count: data.attendance.length },
-          { key: "leave", label: "My Leave & Balances", count: data.leaveRequests.length },
-          { key: "shifts", label: "My Shifts & Swaps", count: data.roster.length },
-          ...(data.team?.isManager
-            ? [{ key: "team", label: "Team Workspace", count: data.team.members.length }]
-            : []),
+          { key: "home", label: "Summary" },
+          { key: "time", label: "Time & Leave" },
+          { key: "profile", label: "Profile & Docs" },
+          {
+            key: "requests",
+            label: "Claims & Help",
+            count: essSummary?.openTicketsCount || undefined,
+          },
+          { key: "growth", label: "Projects & Team" },
         ]}
-        activeKey={tab}
-        onChange={(k) => setTab(k as any)}
+        activeKey={activeGroup}
+        onChange={(groupKey) => setTab(groupDefaults[groupKey])}
       />
+
+      {/* Focused Sub-tabs */}
+      {subTabs.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          {subTabs.map((sub) => {
+            const active = tab === sub.key;
+            return (
+              <button
+                key={sub.key}
+                type="button"
+                onClick={() => setTab(sub.key)}
+                className={`px-3.5 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-2 border transition-colors min-h-[36px] ${
+                  active
+                    ? "bg-ink text-white border-ink"
+                    : "bg-surface text-ink-muted border-border-subtle hover:text-ink hover:bg-surface-subtle"
+                }`}
+              >
+                <span>{sub.label}</span>
+                {typeof sub.count === "number" && (
+                  <span
+                    className={`text-xs tabular-nums ${
+                      active ? "text-gray-300" : "text-primary font-semibold"
+                    }`}
+                  >
+                    {sub.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {tab === "personal" && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -473,7 +668,133 @@ export const WorkspacePage: React.FC<{
               </div>
             </div>
           </div>
+
+          {/* Active Projects Snapshot */}
+          <div className="lg:col-span-6 bg-surface border border-border-subtle rounded-2xl p-5 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-ink inline-flex items-center gap-1.5">
+                <FolderKanban className="w-4 h-4 text-orange-600" /> Active Projects
+              </h2>
+              <button
+                type="button"
+                onClick={() => setTab("projects")}
+                className="text-xs font-semibold text-primary hover:underline"
+              >
+                View All →
+              </button>
+            </div>
+            {(essSummary?.activeProjects || []).length === 0 ? (
+              <p className="text-xs text-ink-muted py-3">No active project assignments yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {(essSummary?.activeProjects || []).map((p: any) => (
+                  <div
+                    key={p.id}
+                    className="p-3 rounded-xl border border-border-subtle flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <p className="font-semibold text-ink">{p.projectName}</p>
+                      <p className="text-[11px] text-ink-muted">
+                        {p.projectCode} · {p.role}
+                      </p>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                      {p.allocationPct}%
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Recent Notifications & HR Announcements */}
+          <div className="lg:col-span-6 bg-surface border border-border-subtle rounded-2xl p-5 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <h2 className="text-sm font-semibold text-ink inline-flex items-center gap-1.5">
+              <Megaphone className="w-4 h-4 text-rose-500" /> Announcements & Notifications
+            </h2>
+            <div className="divide-y divide-stone-100 text-xs">
+              {(essSummary?.recentAnnouncements || []).slice(0, 2).map((ann: any) => (
+                <div key={`ann-${ann.id}`} className="py-2">
+                  <p className="font-semibold text-ink">{ann.title}</p>
+                  <p className="text-[11px] text-ink-muted truncate">{ann.content}</p>
+                </div>
+              ))}
+              {(essSummary?.recentNotifications || []).slice(0, 2).map((n: any) => (
+                <div key={`not-${n.id}`} className="py-2 flex items-start gap-2">
+                  <Bell className="w-3.5 h-3.5 text-amber-500 mt-0.5 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-ink truncate">{n.title}</p>
+                    <p className="text-[11px] text-ink-muted truncate">{n.message}</p>
+                  </div>
+                </div>
+              ))}
+              {(essSummary?.recentAnnouncements?.length || 0) === 0 &&
+                (essSummary?.recentNotifications?.length || 0) === 0 && (
+                  <p className="text-ink-muted py-3">All caught up — no recent notifications.</p>
+                )}
+            </div>
+          </div>
+
+          {hierarchyData && profile && (() => {
+            const myNode = hierarchyData.allEmployees.find((e) => e.id === profile.id);
+            if (!myNode) return null;
+            return (
+              <div className="lg:col-span-12">
+                <EmployeeHierarchyCard
+                  employee={myNode}
+                  allEmployees={hierarchyData.allEmployees}
+                  organizationName={hierarchyData.organization.name}
+                  isCurrentUser
+                  compact
+                  onOpenFullExplorer={() => setTab("hierarchy")}
+                />
+              </div>
+            );
+          })()}
         </div>
+      )}
+
+      {tab === "profile" && <EssProfileView onNotify={onNotify} />}
+
+      {tab === "onboarding" && <EssOnboardingView onNotify={onNotify} />}
+
+      {tab === "projects" && (
+        <EssProjectsView
+          onNotify={onNotify}
+          mode="employee"
+          initialChangeRequestOpen={essIntent === "project-change"}
+          onConsumeIntent={() => setEssIntent(null)}
+        />
+      )}
+
+      {tab === "documents" && (
+        <EssDocumentsView
+          onNotify={onNotify}
+          initialRequestOpen={essIntent === "request-doc"}
+          onConsumeIntent={() => setEssIntent(null)}
+        />
+      )}
+
+      {tab === "assets" && <EssAssetsExpensesView onNotify={onNotify} />}
+
+      {tab === "growth" && <EssGrowthView onNotify={onNotify} />}
+
+      {tab === "helpdesk" && (
+        <EssHelpdeskView
+          onNotify={onNotify}
+          initialRaiseOpen={essIntent === "raise-ticket"}
+          onConsumeIntent={() => setEssIntent(null)}
+        />
+      )}
+
+      {tab === "exit" && <EssExitView onNotify={onNotify} />}
+
+      {tab === "hierarchy" && (
+        <HierarchyExplorer
+          focusEmployeeId={profile?.id ?? user?.employeeId ?? null}
+          title="Organisation Hierarchy"
+          subtitle="View every employee's complete path (Org → Branch → Department → Designation → Employee) and reporting line"
+        />
       )}
 
       {tab === "attendance" && (
@@ -570,6 +891,9 @@ export const WorkspacePage: React.FC<{
                 })}
               </tbody>
             </table>
+          </div>
+          <div className="p-4 border-t border-border-subtle">
+            <EssAttendanceExtras onNotify={onNotify} />
           </div>
         </div>
       )}

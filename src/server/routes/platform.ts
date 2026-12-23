@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { Router } from "express";
 import { z } from "zod";
 import { db } from "../../db/index.ts";
@@ -29,6 +29,23 @@ const PLATFORM_TENANT_CODE = "ORANGE_VIRTUAL";
 function generateSecureTempPassword(): string {
   // 16+ char cryptographically random temporary password
   return `${crypto.randomBytes(10).toString("base64url")}A1!`;
+}
+
+function generateSlugBase(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20);
+  return base || "org";
+}
+
+function generateCodeBase(name: string): string {
+  const base = name
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "")
+    .slice(0, 10);
+  return base || "ORG";
 }
 
 async function getCustomerTenantOrError(tenantId: number) {
@@ -190,15 +207,15 @@ router.post("/organizations", async (req: AuthRequest, res) => {
       workspaceCode: z
         .string()
         .trim()
-        .min(2, "Workspace code must be at least 2 characters")
         .max(24)
-        .regex(/^[a-zA-Z0-9-]+$/, "Workspace code may only contain letters, numbers, and hyphens"),
+        .regex(/^[a-zA-Z0-9-]*$/, "Workspace code may only contain letters, numbers, and hyphens")
+        .optional(),
       subdomain: z
         .string()
         .trim()
-        .min(2, "Subdomain must be at least 2 characters")
         .max(32)
-        .regex(/^[a-zA-Z0-9-]+$/, "Subdomain may only contain letters, numbers, and hyphens"),
+        .regex(/^[a-zA-Z0-9-]*$/, "Subdomain may only contain letters, numbers, and hyphens")
+        .optional(),
       email: z.string().trim().max(254).email("Valid organisation email is required"),
       phone: z.string().trim().min(5, "Organisation phone is required"),
       country: z.string().trim().min(2, "Country is required"),
@@ -216,8 +233,11 @@ router.post("/organizations", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid organisation payload" });
     }
 
-    const cleanCode = parsed.data.workspaceCode.toUpperCase();
-    const cleanSubdomain = parsed.data.subdomain.toLowerCase();
+    const suffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+    const rawCode = parsed.data.workspaceCode?.trim();
+    const rawSub = parsed.data.subdomain?.trim();
+    const cleanCode = (rawCode && rawCode.length >= 2 ? rawCode : `${generateCodeBase(parsed.data.name)}${suffix}`).toUpperCase();
+    const cleanSubdomain = (rawSub && rawSub.length >= 2 ? rawSub : `${generateSlugBase(parsed.data.name)}-${suffix.toLowerCase()}`).toLowerCase();
     const cleanOrgEmail = parsed.data.email.toLowerCase();
     const cleanAdminEmail = parsed.data.adminEmail.toLowerCase();
 
@@ -229,6 +249,15 @@ router.post("/organizations", async (req: AuthRequest, res) => {
     const passwordHash = await bcrypt.hash(tempPassword, 10);
 
     const outcome = await db.transaction(async (tx) => {
+      const [dupAdminEmail] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`LOWER(TRIM(${users.email})) = ${cleanAdminEmail}`)
+        .limit(1);
+      if (dupAdminEmail) {
+        return { kind: "dup_admin_email" as const };
+      }
+
       const [dupCode] = await tx
         .select({ id: tenants.id })
         .from(tenants)
@@ -339,6 +368,9 @@ router.post("/organizations", async (req: AuthRequest, res) => {
       return { kind: "ok" as const, tenant: createdTenant, admin: createdAdmin };
     });
 
+    if (outcome.kind === "dup_admin_email") {
+      return res.status(409).json({ error: "An account with this admin email already exists." });
+    }
     if (outcome.kind === "dup_code") {
       return res.status(409).json({ error: "Workspace code already exists." });
     }
